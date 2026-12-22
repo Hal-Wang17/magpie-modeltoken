@@ -12,7 +12,13 @@ import {
 } from "./client.mjs"
 import { buildModelCatalog, enrichModel, MODELS_DEV_BASE_URL, PRICING_FALLBACK } from "./models.mjs"
 import { createPanelSessions, panelCredentialOf } from "./session.mjs"
-import { runFullCheckinAndWork, runWorkAutomation, shanghaiDay } from "./work.mjs"
+import {
+  buildWorkUsageWindows,
+  runFullCheckinAndWork,
+  runWorkAutomation,
+  shanghaiDay,
+  shouldAdvanceWorkOnUsage,
+} from "./work.mjs"
 
 const PROVIDER = "modeltoken"
 const DISPLAY_NAME = "模型token小店"
@@ -49,11 +55,25 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
 
   const routes = new Map()
   const claims = new Map()
+  const workLocks = new Map()
+  const idleRetryAt = new Map()
+  const nextWakeByScope = new Map()
   const signingIn = new Map()
   const catalogFile = input.directory ? join(input.directory, "modeltoken-groups.json") : undefined
   let catalogWrite = Promise.resolve()
 
   const scopeOf = auth => credentialHash(JSON.stringify([panelOrigin, auth?.metadata?.userId ?? apiKeyOf(auth)]))
+
+  async function withWorkLock(scope, fn) {
+    const prev = workLocks.get(scope) ?? Promise.resolve()
+    const next = prev.catch(() => {}).then(fn)
+    workLocks.set(scope, next)
+    try {
+      return await next
+    } finally {
+      if (workLocks.get(scope) === next) workLocks.delete(scope)
+    }
+  }
 
   async function resolveAccountKeys(token, userId, explicitKey = "", provision = true, signal) {
     const normalizedExplicit = ensureSkPrefix(explicitKey)
@@ -327,15 +347,65 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
     }
 
     const signal = context?.signal
+    const scope = scopeOf(auth)
     try {
       return await sessions.withPanel(auth, async (token, uid) => {
-        const day = shanghaiDay()
-        const [me, checkinInfo, workInfo, bankInfo] = await Promise.all([
+        const nowMs = Date.now()
+        const day = shanghaiDay(nowMs)
+        let [me, checkinInfo, workInfo, bankInfo] = await Promise.all([
           api.self(token, uid, signal),
           api.checkinStatus(token, uid, day.month, signal).catch(() => null),
           api.workOverview(token, uid, signal).catch(() => null),
           api.bankOverview(token, uid, signal).catch(() => null),
         ])
+
+        const autoWork = flag("autoWork", true)
+        const autoWithdraw = flag("autoWithdrawWorkToWallet", true)
+        if (
+          shouldAdvanceWorkOnUsage({
+            me,
+            workInfo,
+            bankInfo,
+            autoWork,
+            autoWithdrawToWallet: autoWithdraw,
+            nowMs,
+            idleRetryAfterMs: idleRetryAt.get(scope) ?? 0,
+          })
+        ) {
+          const qqVerified = (Number(me?.role ?? 0) >= 100) || Number(me?.qq_verified_at ?? 0) > 0
+          const workRes = await withWorkLock(scope, () =>
+            runWorkAutomation({
+              api,
+              token,
+              userId: uid,
+              nowMs: Date.now(),
+              quotaPerUnit,
+              autoStartShift: autoWork,
+              autoHireJobs: autoWork,
+              autoClaimTasks: autoWork,
+              autoWithdrawToWallet: autoWithdraw,
+              qqVerified,
+              signal,
+            }),
+          ).catch(() => null)
+
+          if (workRes) {
+            if (workRes.nextWakeMs > 0) nextWakeByScope.set(scope, workRes.nextWakeMs)
+            if (workRes.activeShift) {
+              idleRetryAt.delete(scope)
+            } else {
+              const cooldownUntil = Math.min(workRes.nextWakeMs || Date.now() + 120_000, Date.now() + 300_000)
+              idleRetryAt.set(scope, cooldownUntil)
+            }
+            if (workRes.overview) workInfo = workRes.overview
+            const [freshMe, freshBank] = await Promise.all([
+              api.self(token, uid, signal).catch(() => me),
+              api.bankOverview(token, uid, signal).catch(() => bankInfo),
+            ])
+            me = freshMe
+            bankInfo = freshBank
+          }
+        }
 
         const balanceUsd = quotaToUsd(me.quota, quotaPerUnit)
         const usedUsd = quotaToUsd(me.used_quota, quotaPerUnit)
@@ -350,6 +420,28 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
           },
         ]
 
+        const qqVerified = (Number(me.role ?? 0) >= 100) || Number(me.qq_verified_at ?? 0) > 0
+        windows.push(
+          ...buildWorkUsageWindows({
+            workInfo,
+            qqVerified,
+            quotaPerUnit,
+            nowMs: Date.now(),
+            nextWakeMs: nextWakeByScope.get(scope) ?? 0,
+          }),
+        )
+
+        if (checkinInfo) {
+          const checked = Boolean(checkinInfo?.stats?.checked_in_today)
+          const todayRec = (checkinInfo?.stats?.records ?? []).find(r => r?.checkin_date === day.date)
+          const todayBonus = todayRec ? ` (+$${quotaToUsd(todayRec.quota_awarded, quotaPerUnit).toFixed(2)})` : ""
+          windows.push({
+            name: "每日签到",
+            display: checked ? `今日已签到${todayBonus}` : "今日待签到",
+            aside: true,
+          })
+        }
+
         const checkingAcc = (bankInfo?.accounts ?? []).find(a => a?.account_type === "checking")
         const checkingQuota = Number(checkingAcc?.balance ?? bankInfo?.assets?.checking ?? 0)
         const netBankQuota = Number(bankInfo?.assets?.net ?? checkingQuota)
@@ -363,50 +455,14 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
           })
         }
 
-        if (checkinInfo) {
-          const checked = Boolean(checkinInfo?.stats?.checked_in_today)
-          const todayRec = (checkinInfo?.stats?.records ?? []).find(r => r?.checkin_date === day.date)
-          const todayBonus = todayRec ? `（+$${quotaToUsd(todayRec.quota_awarded, quotaPerUnit).toFixed(2)}）` : ""
-          windows.push({
-            name: "每日签到",
-            display: checked ? `今日已签到${todayBonus}` : "今日待签到",
-            resetsAt: day.resetsAt,
-            aside: true,
-          })
-        }
-
-        const qqVerified = (Number(me.role ?? 0) >= 100) || Number(me.qq_verified_at ?? 0) > 0
         const actions = []
-        if (!qqVerified) {
-          windows.push({ name: "打工中心", display: "需先在网站个人资料绑定 QQ 群验证", aside: true })
-        } else if (workInfo?.profile) {
-          const stamina = `${workInfo.profile.stamina}/${workInfo.settings?.stamina_max ?? 50}`
-          const active = workInfo.active_shift
-          const nowSec = Math.floor(Date.now() / 1000)
-          if (active) {
-            const done = nowSec >= Number(active.ends_at || 0)
-            windows.push({
-              name: "打工中心",
-              display: done
-                ? `${active.job_name} 已完成（待结算）· 体力 ${stamina}`
-                : `${active.job_name} 进行中 · 体力 ${stamina}`,
-              ...(Number(active.ends_at) > 0 ? { resetsAt: Number(active.ends_at) * 1000 } : {}),
-              aside: true,
-            })
-          } else {
-            windows.push({
-              name: "打工中心",
-              display: `空闲待派班 · 体力 ${stamina} · 累计 $${quotaToUsd(workInfo.profile.total_earned, quotaPerUnit).toFixed(2)}`,
-              aside: true,
-            })
-          }
+        if (qqVerified && workInfo?.profile) {
           actions.push({
             id: "work-cycle",
             label: "立即打工 / 结算",
             labels: { zh: "立即打工 / 结算", en: "Run Work Shift" },
           })
         }
-
         if (checkingQuota > 0) {
           actions.push({
             id: "withdraw-bank",
@@ -437,20 +493,26 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
     const scope = scopeOf(auth)
     if (claims.has(scope)) return claims.get(scope)
 
-    const task = sessions.withPanel(
-      auth,
-      (token, uid) =>
-        runFullCheckinAndWork({
-          api,
-          token,
-          userId: uid,
-          quotaPerUnit,
-          enableWork: flag("autoWork", true),
-          autoWithdrawToWallet: flag("autoWithdrawWorkToWallet", true),
-          signal: context?.signal,
-        }),
-      context?.signal,
-      { allowPassword: true },
+    const task = withWorkLock(scope, () =>
+      sessions.withPanel(
+        auth,
+        async (token, uid) => {
+          const res = await runFullCheckinAndWork({
+            api,
+            token,
+            userId: uid,
+            quotaPerUnit,
+            enableWork: flag("autoWork", true),
+            autoWithdrawToWallet: flag("autoWithdrawWorkToWallet", true),
+            signal: context?.signal,
+          })
+          if (res?.until > Date.now()) nextWakeByScope.set(scope, res.until)
+          idleRetryAt.delete(scope)
+          return res
+        },
+        context?.signal,
+        { allowPassword: true },
+      ),
     )
     claims.set(scope, task)
     try {
@@ -463,39 +525,43 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
   async function action(getAuth, _provider, { id, signal } = {}) {
     const auth = sessions.latest(await getAuth())
     if (!auth || !panelCredentialOf(auth)) throw new Error("请先登录面板账号")
-    return await sessions.withPanel(auth, async (token, uid) => {
-      if (id === "work-cycle") {
-        const me = await api.self(token, uid, signal)
-        const qqVerified = (Number(me.role ?? 0) >= 100) || Number(me.qq_verified_at ?? 0) > 0
-        const res = await runWorkAutomation({
-          api,
-          token,
-          userId: uid,
-          quotaPerUnit,
-          autoStartShift: true,
-          autoClaimTasks: true,
-          autoWithdrawToWallet: flag("autoWithdrawWorkToWallet", true),
-          qqVerified,
-          signal,
-        })
-        if (!res.enabled) throw new Error(res.ineligibleReason || "打工中心暂不可用")
-        if (res.notes.length) return { message: res.notes.join(" · ") }
-        if (res.activeShift) {
-          const mins = Math.max(1, Math.ceil((res.activeShift.endsAtMs - Date.now()) / 60_000))
-          return { message: `当前「${res.activeShift.jobName}」进行中，约 ${mins} 分钟后可结算` }
+    const scope = scopeOf(auth)
+    return await withWorkLock(scope, () =>
+      sessions.withPanel(auth, async (token, uid) => {
+        if (id === "work-cycle") {
+          const me = await api.self(token, uid, signal)
+          const qqVerified = (Number(me.role ?? 0) >= 100) || Number(me.qq_verified_at ?? 0) > 0
+          const res = await runWorkAutomation({
+            api,
+            token,
+            userId: uid,
+            quotaPerUnit,
+            autoStartShift: true,
+            autoHireJobs: true,
+            autoClaimTasks: true,
+            autoWithdrawToWallet: flag("autoWithdrawWorkToWallet", true),
+            qqVerified,
+            signal,
+          })
+          if (!res.enabled) throw new Error(res.ineligibleReason || "打工中心暂不可用")
+          if (res.notes.length) return { message: res.notes.join(" · ") }
+          if (res.activeShift) {
+            const mins = Math.max(1, Math.ceil((res.activeShift.endsAtMs - Date.now()) / 60_000))
+            return { message: `当前「${res.activeShift.jobName}」进行中，约 ${mins} 分钟后可结算` }
+          }
+          return { message: `当前无可用岗位或体力不足（体力 ${res.stamina}/${res.staminaMax}）` }
         }
-        return { message: `当前无可用岗位或体力不足（体力 ${res.stamina}/${res.staminaMax}）` }
-      }
-      if (id === "withdraw-bank") {
-        const bank = await api.bankOverview(token, uid, signal)
-        const checkingAcc = (bank?.accounts ?? []).find(a => a?.account_type === "checking" && a?.status === "active")
-        const available = Math.floor(Math.max(0, Number(checkingAcc ? checkingAcc.balance - (checkingAcc.frozen || 0) : bank?.assets?.checking ?? 0)))
-        if (available <= 0) return { message: "银行活期账户当前没有可提现余额" }
-        await api.bankWithdraw(token, uid, available, signal)
-        return { message: `已从银行活期提现 $${quotaToUsd(available, quotaPerUnit).toFixed(2)} 到 API 钱包` }
-      }
-      throw new Error(`未知操作：${id}`)
-    }, signal, { allowPassword: true })
+        if (id === "withdraw-bank") {
+          const bank = await api.bankOverview(token, uid, signal)
+          const checkingAcc = (bank?.accounts ?? []).find(a => a?.account_type === "checking" && a?.status === "active")
+          const available = Math.floor(Math.max(0, Number(checkingAcc ? checkingAcc.balance - (checkingAcc.frozen || 0) : bank?.assets?.checking ?? 0)))
+          if (available <= 0) return { message: "银行活期账户当前没有可提现余额" }
+          await api.bankWithdraw(token, uid, available, signal)
+          return { message: `已从银行活期提现 $${quotaToUsd(available, quotaPerUnit).toFixed(2)} 到 API 钱包` }
+        }
+        throw new Error(`未知操作：${id}`)
+      }, signal, { allowPassword: true }),
+    )
   }
 
   return {
@@ -524,15 +590,15 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
       options: [
         {
           key: "autoWork",
-          label: "签到时自动打工与领奖",
-          description: "签到时自动结算已完成班次、入职免面试岗位并挑最高时薪班次开班、领取已完成任务奖，并按班次结束时间预约下次结算。",
+          label: "全自动打工、入职新工种与领奖",
+          description: "在签到及后台刷新余额时自动结算已完成班次、投递/入职所有已解锁新工种、按最大综合收益组合自动开班、领取任务奖，并按班次结束时刻滚动预约下次检查。",
           default: true,
           placement: "top",
         },
         {
           key: "autoWithdrawWorkToWallet",
-          label: "打工工资自动提现到钱包",
-          description: "结算工资或领取任务奖后，自动将银行活期余额免手续费转回 API 钱包额度。",
+          label: "打工工资自动进入钱包",
+          description: "结算工资或领取任务奖后，自动将银行活期余额全额免手续费转入 API 钱包额度。",
           default: true,
           placement: "top",
         },

@@ -148,6 +148,67 @@ test("打工选班算法：自动挑选体力足够、免面试或已入职且�
   assert.equal(best2.job.id, 14)
   assert.equal(best2.shift.code, "morning")
   assert.equal(best2.cost, 2)
+
+  // High-pay high-stamina job + begging stamina-refill combination:
+  // Suppose a newly hired job id=99 pays 4,000,000 base in 3600s costing 25 stamina (night cost 35 <= 50, net $10.83/hr > begging $4.92/hr):
+  // At stamina 50 -> picks job 99 night; at stamina 20 (< 35) -> seamlessly runs begging night (+7 net stamina + $4.92/hr) to refill stamina!
+  const comboJobs = [
+    ...jobs.map(j => (j.id === 14 ? { ...j, hired: true, can_apply: false } : j)),
+    {
+      id: 99,
+      name: "AI训练师",
+      pay_type: "hourly",
+      base_pay: 4_000_000,
+      shift_minutes: 60,
+      stamina_cost: 25,
+      duration_sec: 3600,
+      daily_limit: 5,
+      daily_count: 0,
+      min_reputation: 0,
+      interview_required: true,
+      hired: true,
+      can_apply: false,
+      enabled: true,
+    },
+  ]
+  const comboHigh = pickBestShiftPlan({
+    jobs: comboJobs,
+    shiftTypes,
+    profile: { stamina: 50, reputation: 100 },
+    skills: [],
+    settings: { stamina_max: 50, stamina_regen_seconds: 160, skill_bonus_bps: 300, tax_bps: 500 },
+    nowSec,
+  })
+  assert.equal(comboHigh.job.id, 99)
+  assert.equal(comboHigh.shift.code, "night")
+
+  const comboRefill = pickBestShiftPlan({
+    jobs: comboJobs,
+    shiftTypes,
+    profile: { stamina: 20, reputation: 100 },
+    skills: [],
+    settings: { stamina_max: 50, stamina_regen_seconds: 160, skill_bonus_bps: 300, tax_bps: 500 },
+    nowSec,
+  })
+  assert.equal(comboRefill.job.id, 14)
+  assert.equal(comboRefill.shift.code, "night")
+
+  // Burst stamina trap guard when NO stamina-surplus job exists (all jobs consume net stamina > regen):
+  // Job A: 900s, cost 45 stamina (regen = 45*160 = 7200s!), net = 1,900,000 -> true sustainable rate = 950k/hr
+  // Job B: 3600s, cost 25 stamina (regen = 25*160 = 4000s > 3600s), net = 1,710,000 -> sustainable rate = 1.539M/hr!
+  const trapJobs = [
+    { id: 10, name: "短时透支工", pay_type: "hourly", base_pay: 2_000_000, shift_minutes: 60, stamina_cost: 45, duration_sec: 900, hired: true, enabled: true },
+    { id: 11, name: "稳健高薪工", pay_type: "hourly", base_pay: 1_800_000, shift_minutes: 60, stamina_cost: 25, duration_sec: 3600, hired: true, enabled: true },
+  ]
+  const trapPick = pickBestShiftPlan({
+    jobs: trapJobs,
+    shiftTypes: [shiftTypes[0]],
+    profile: { stamina: 45, reputation: 100 },
+    skills: [],
+    settings: { stamina_max: 50, stamina_regen_seconds: 160, skill_bonus_bps: 300, tax_bps: 500 },
+    nowSec,
+  })
+  assert.equal(trapPick.job.id, 11)
 })
 
 test("端到端验证：系统令牌与加密密码登录、多分组密钥路由、每日签到、全自动打工结算/开班/领任务/银行提现", async t => {
@@ -165,6 +226,8 @@ test("端到端验证：系统令牌与加密密码登录、多分组密钥路�
   let totalShifts = 0
   let currentStreak = 1
   let flyerHired = false
+  let coderHired = false
+  let nextShiftSeq = 902
   let activeShift = {
     id: 901,
     job_id: 1,
@@ -389,7 +452,35 @@ test("端到端验证：系统令牌与加密密码登录、多分组密钥路�
             { code: "morning", name: "早班", pay_multiplier_bps: 10000, stamina_multiplier_bps: 10000, bonus: 0, enabled: true },
             { code: "night", name: "夜班", pay_multiplier_bps: 13000, stamina_multiplier_bps: 14000, bonus: 500_000, enabled: true },
           ],
-          skills: [],
+          skills: [{ skill_type: "technical", level: 6 }],
+          tasks: [
+            {
+              id: 1,
+              code: "daily_shifts_1",
+              name: "每日打工 1 次",
+              period: "daily",
+              metric: "shifts",
+              target: 1,
+              progress: totalShifts,
+              reward: 250_000,
+              claimable: totalShifts >= 1 && !taskClaimed,
+              claimed: taskClaimed,
+              enabled: true,
+            },
+            {
+              id: 3,
+              code: "daily_earn_5",
+              name: "每日工资 $5",
+              period: "daily",
+              metric: "earnings",
+              target: 2_500_000,
+              progress: totalEarned,
+              reward: 500_000,
+              claimable: false,
+              claimed: false,
+              enabled: true,
+            },
+          ],
           active_shift: activeShift,
         },
       }))
@@ -424,7 +515,26 @@ test("端到端验证：系统令牌与加密密码登录、多分组密钥路�
               min_reputation: 0,
               interview_required: false,
               hired: flyerHired,
-              can_apply: true,
+              can_apply: !flyerHired,
+              enabled: true,
+            },
+            {
+              id: 25,
+              code: "coder",
+              name: "程序员",
+              pay_type: "hourly",
+              base_pay: 3_000_000,
+              shift_minutes: 60,
+              stamina_cost: 30,
+              duration_sec: 34_000,
+              daily_limit: 1,
+              daily_count: 0,
+              required_skill_type: "technical",
+              required_skill_level: 6,
+              min_reputation: 100,
+              interview_required: true,
+              hired: coderHired,
+              can_apply: !coderHired,
               enabled: true,
             },
           ],
@@ -433,14 +543,18 @@ test("端到端验证：系统令牌与加密密码登录、多分组密钥路�
     }
     if (url.pathname === "/api/work/jobs/1/apply" && req.method === "POST") {
       flyerHired = true
-      return res.end(JSON.stringify({ success: true, data: { message: "入职成功" } }))
+      return res.end(JSON.stringify({ success: true, data: { hired: true, message: "入职成功" } }))
+    }
+    if (url.pathname === "/api/work/jobs/25/apply" && req.method === "POST") {
+      coderHired = true
+      return res.end(JSON.stringify({ success: true, data: { hired: true, message: "面试通过，已录用" } }))
     }
     if (url.pathname === "/api/work/jobs/1/start" && req.method === "POST") {
       assert.equal(body.shift_type, "night")
       stamina -= 28
       const nowSec = Math.floor(Date.now() / 1000)
       activeShift = {
-        id: 902,
+        id: nextShiftSeq++,
         job_id: 1,
         job_name: "发传单",
         shift_type: "night",
@@ -449,6 +563,14 @@ test("端到端验证：系统令牌与加密密码登录、多分组密钥路�
         ends_at: nowSec + 3600,
       }
       return res.end(JSON.stringify({ success: true, data: { shift: activeShift } }))
+    }
+    if (url.pathname === "/api/work/shifts/902/claim" && req.method === "POST") {
+      const netPay = 1_710_000 // $3.42
+      checkingQuota += netPay
+      totalEarned += netPay
+      totalShifts += 1
+      activeShift = null
+      return res.end(JSON.stringify({ success: true, data: { net_pay: netPay, gross_pay: 1_800_000, tax: 90_000 } }))
     }
     if (url.pathname === "/api/work/tasks") {
       return res.end(JSON.stringify({
@@ -557,17 +679,35 @@ test("端到端验证：系统令牌与加密密码登录、多分组密钥路�
   // until should point to activeShift.ends_at * 1000 + 3000 so host wakes up when shift 902 finishes!
   assert.ok(Math.abs(checkinRes.until - (activeShift.ends_at * 1000 + 3000)) < 1000)
 
-  // 5. Usage card shows updated wallet balance and active work shift
+  // 5. Usage card shows updated wallet balance, inline active work shift with countdown resetsAt, and daily work stats
   const usageRes = await plugin.auth.usage(async () => savedAuth)
   assert.equal(usageRes.balance, "5153.92 USD")
+  assert.equal(flyerHired, true)
+  assert.equal(coderHired, true) // interview_required new job was ALSO automatically applied & hired!
   assert.match(usageRes.windows.find(w => w.name === "每日签到").display, /今日已签到/)
-  assert.match(usageRes.windows.find(w => w.name === "打工中心").display, /发传单 进行中/)
+  const workStateWin = usageRes.windows.find(w => w.name === "打工状态")
+  assert.match(workStateWin.display, /发传单·夜班 · 体力/)
+  assert.equal(workStateWin.aside, true)
+  assert.ok(workStateWin.resetsAt > Date.now())
+  const todayWorkWin = usageRes.windows.find(w => w.name === "今日打工")
+  assert.match(todayWorkWin.display, /今日 1\/3 班 · 今日 \+\$3\.42 · 任务 1\/2/)
+  assert.equal(todayWorkWin.aside, true)
   assert.ok(usageRes.actions.some(a => a.id === "work-cycle"))
 
   // 6. Second check-in call while shift 902 is still running -> outcome "done", credit 0, preserves shift wake time
   const secondRes = await plugin.auth.checkin(async () => savedAuth)
   assert.equal(secondRes.outcome, "done")
   assert.equal(secondRes.credit, 0)
+
+  // 7. When shift 902 finishes and Agent2API polls usage() in the background (even without checkin()),
+  // usage() automatically settles shift 902, withdraws +$3.42 to API wallet, and starts the next optimal shift!
+  stamina = 50
+  activeShift.ends_at = Math.floor(Date.now() / 1000) - 5
+  const usageAfterShift = await plugin.auth.usage(async () => savedAuth)
+  assert.equal(checkingQuota, 0)
+  assert.equal(usageAfterShift.balance, "5157.34 USD")
+  assert.ok(activeShift && activeShift.id === 903)
+  assert.match(usageAfterShift.windows.find(w => w.name === "今日打工").display, /今日 2\/3 班 · 今日 \+\$6\.84/)
 })
 
 test("辅助函数校验：sk- 前缀与 Cookie 规范化", () => {
