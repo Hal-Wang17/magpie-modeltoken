@@ -56,6 +56,8 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
   const routes = new Map()
   const claims = new Map()
   const workLocks = new Map()
+  const wakeTimers = new Map()
+  const checkedDateByScope = new Map()
   const idleRetryAt = new Map()
   const nextWakeByScope = new Map()
   const signingIn = new Map()
@@ -73,6 +75,68 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
     } finally {
       if (workLocks.get(scope) === next) workLocks.delete(scope)
     }
+  }
+
+  function scheduleShiftWakeTimer(scope, getAuth, fallbackAuth, wakeAtMs) {
+    if (options.enableBackgroundTimer === false || !flag("autoWork", true)) return
+    if (!(Number(wakeAtMs) > Date.now())) return
+    const prevTimer = wakeTimers.get(scope)
+    if (prevTimer) clearTimeout(prevTimer)
+
+    const delayMs = Math.max(2_000, Math.min(Number(wakeAtMs) - Date.now() + 1_500, 12 * 3_600_000))
+    const timer = setTimeout(async () => {
+      wakeTimers.delete(scope)
+      if (!flag("autoWork", true)) return
+      try {
+        const liveAuth = typeof getAuth === "function" ? await getAuth().catch(() => null) : null
+        const currentAuth = sessions.latest(liveAuth ?? fallbackAuth)
+        if (!currentAuth || !panelCredentialOf(currentAuth)) return
+
+        await withWorkLock(scope, () =>
+          sessions.withPanel(
+            currentAuth,
+            async (token, uid) => {
+              const today = shanghaiDay().date
+              if (checkedDateByScope.get(scope) !== today) {
+                const ck = await import("./work.mjs").then(m =>
+                  m.runDailyCheckinOnly({ api, token, userId: uid, quotaPerUnit }),
+                ).catch(() => null)
+                if (ck && ["claimed", "already", "disabled"].includes(ck.status)) {
+                  checkedDateByScope.set(scope, today)
+                }
+              }
+
+              const me = await api.self(token, uid)
+              const qqVerified = (Number(me?.role ?? 0) >= 100) || Number(me?.qq_verified_at ?? 0) > 0
+              const res = await runWorkAutomation({
+                api,
+                token,
+                userId: uid,
+                nowMs: Date.now(),
+                quotaPerUnit,
+                autoStartShift: true,
+                autoHireJobs: true,
+                autoClaimTasks: true,
+                autoTrainSkills: flag("autoTrainWeeklySkill", true),
+                autoWithdrawToWallet: flag("autoWithdrawWorkToWallet", true),
+                qqVerified,
+              })
+              if (res?.nextWakeMs > Date.now()) {
+                nextWakeByScope.set(scope, res.nextWakeMs)
+                idleRetryAt.delete(scope)
+                scheduleShiftWakeTimer(scope, getAuth, currentAuth, res.nextWakeMs)
+              }
+            },
+            undefined,
+            { allowPassword: false },
+          ),
+        )
+      } catch {
+        // Host unloaded plugin or transient network error; next usage/checkin poll will re-arm
+      }
+    }, delayMs)
+    timer.unref?.()
+    wakeTimers.set(scope, timer)
   }
 
   async function resolveAccountKeys(token, userId, explicitKey = "", provision = true, signal) {
@@ -360,7 +424,12 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
         ])
 
         const autoWork = flag("autoWork", true)
+        const autoTrain = flag("autoTrainWeeklySkill", true)
         const autoWithdraw = flag("autoWithdrawWorkToWallet", true)
+        if (checkinInfo?.stats?.checked_in_today) {
+          checkedDateByScope.set(scope, day.date)
+        }
+
         if (
           shouldAdvanceWorkOnUsage({
             me,
@@ -383,6 +452,7 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
               autoStartShift: autoWork,
               autoHireJobs: autoWork,
               autoClaimTasks: autoWork,
+              autoTrainSkills: autoWork && autoTrain,
               autoWithdrawToWallet: autoWithdraw,
               qqVerified,
               signal,
@@ -405,6 +475,14 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
             me = freshMe
             bankInfo = freshBank
           }
+        }
+
+        const activeEndsMs = Number(workInfo?.active_shift?.ends_at || 0) * 1000
+        const targetWakeMs = activeEndsMs > Date.now()
+          ? activeEndsMs + 2_000
+          : (nextWakeByScope.get(scope) ?? 0)
+        if (targetWakeMs > Date.now()) {
+          scheduleShiftWakeTimer(scope, getAuth, auth, targetWakeMs)
         }
 
         const balanceUsd = quotaToUsd(me.quota, quotaPerUnit)
@@ -503,10 +581,17 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
             userId: uid,
             quotaPerUnit,
             enableWork: flag("autoWork", true),
+            autoTrainSkills: flag("autoTrainWeeklySkill", true),
             autoWithdrawToWallet: flag("autoWithdrawWorkToWallet", true),
             signal: context?.signal,
           })
-          if (res?.until > Date.now()) nextWakeByScope.set(scope, res.until)
+          if (res?.outcome === "claimed" || res?.outcome === "done") {
+            checkedDateByScope.set(scope, shanghaiDay().date)
+          }
+          if (res?.until > Date.now()) {
+            nextWakeByScope.set(scope, res.until)
+            scheduleShiftWakeTimer(scope, getAuth, auth, res.until)
+          }
           idleRetryAt.delete(scope)
           return res
         },
@@ -539,10 +624,15 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
             autoStartShift: true,
             autoHireJobs: true,
             autoClaimTasks: true,
+            autoTrainSkills: flag("autoTrainWeeklySkill", true),
             autoWithdrawToWallet: flag("autoWithdrawWorkToWallet", true),
             qqVerified,
             signal,
           })
+          if (res?.nextWakeMs > Date.now()) {
+            nextWakeByScope.set(scope, res.nextWakeMs)
+            scheduleShiftWakeTimer(scope, getAuth, auth, res.nextWakeMs)
+          }
           if (!res.enabled) throw new Error(res.ineligibleReason || "打工中心暂不可用")
           if (res.notes.length) return { message: res.notes.join(" · ") }
           if (res.activeShift) {
@@ -590,8 +680,15 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
       options: [
         {
           key: "autoWork",
-          label: "全自动打工、入职新工种与领奖",
-          description: "在签到及后台刷新余额时自动结算已完成班次、投递/入职所有已解锁新工种、按最大综合收益组合自动开班、领取任务奖，并按班次结束时刻滚动预约下次检查。",
+          label: "全自动打工、秒级续班与入职新工种",
+          description: "自动结算已完成班次、投递/入职所有已解锁新工种、按最大综合收益组合自动开班、领取任务奖，并在班次结束时进程内秒级自动唤醒续班。",
+          default: true,
+          placement: "top",
+        },
+        {
+          key: "autoTrainWeeklySkill",
+          label: "自动用活期工资进修解锁周常技能奖",
+          description: "仅用刚结算的银行活期打工收入（绝不动用原钱包余额）集中进修最低成本课程至 3 级，永久解锁每周 +$5.00 技能任务奖并顺带解锁新工种，达标后自动停止买课。",
           default: true,
           placement: "top",
         },

@@ -3,11 +3,22 @@ import { DEFAULT_QUOTA_PER_UNIT, quotaToUsd } from "./client.mjs"
 const DAY_MS = 86_400_000
 const SHANGHAI_OFFSET_MS = 8 * 3_600_000
 const RETRY_MS = 10 * 60_000
+const MIDNIGHT_BUFFER_MS = 5_000
+const MIN_ROLLING_HOLD_MS = 15_000
+const MAX_INSTANT_SHIFTS_PER_CYCLE = 5
 
 const DEFAULT_SHIFT_NAMES = {
   morning: "早班",
   evening: "晚班",
   night: "夜班",
+}
+
+const SKILL_LABELS = {
+  communication: "沟通",
+  physical: "体力",
+  technical: "技术",
+  creative: "创意",
+  service: "服务",
 }
 
 export function shanghaiDay(ms = Date.now()) {
@@ -33,6 +44,11 @@ export function shiftTypeLabel(shiftTypes = [], code = "") {
   return DEFAULT_SHIFT_NAMES[key] ?? key
 }
 
+export function skillTypeLabel(code = "") {
+  const key = String(code ?? "").trim()
+  return SKILL_LABELS[key] ?? key
+}
+
 function isAlreadyCheckedInMessage(msg) {
   return /已签到|已经签到|already\s*checked\s*in/i.test(String(msg ?? ""))
 }
@@ -44,8 +60,8 @@ export function effectiveStaminaCost(job, shiftType) {
 }
 
 export function estimateShiftNetQuota(job, shiftType, skillMap = new Map(), skillBonusBps = 300, taxBps = 500) {
-  const durationSec = Number(job?.duration_sec ?? 0)
-  if (!(durationSec > 0)) return 0
+  const rawDuration = Number(job?.duration_sec ?? -1)
+  if (!Number.isFinite(rawDuration) || rawDuration < 0) return 0
   const basePay = Math.max(0, Number(job?.base_pay ?? 0))
   const shiftMinutes = Number(job?.shift_minutes || 60)
   let rawPay = 0
@@ -64,18 +80,28 @@ export function estimateShiftNetQuota(job, shiftType, skillMap = new Map(), skil
 }
 
 export function estimateShiftHourlyQuota(job, shiftType, skillMap = new Map(), skillBonusBps = 300, taxBps = 500) {
-  const durationSec = Number(job?.duration_sec ?? 0)
-  if (!(durationSec > 0)) return 0
+  const rawDuration = Number(job?.duration_sec ?? -1)
+  if (!Number.isFinite(rawDuration) || rawDuration < 0) return 0
+  const durationSec = Math.max(1, rawDuration)
   const net = estimateShiftNetQuota(job, shiftType, skillMap, skillBonusBps, taxBps)
   return (net / durationSec) * 3600
 }
 
-export function estimateMilestoneContributionQuota({ netPayQuota = 0, job, tasks = [], settings = {}, jobs = [] }) {
+export function estimateMilestoneContributionQuota({
+  netPayQuota = 0,
+  job,
+  tasks = [],
+  achievements = [],
+  settings = {},
+  jobs = [],
+}) {
   const activeTasks = (tasks ?? []).filter(t => t && t.enabled !== false && !t.claimed)
   const fullTarget = Math.max(0, Number(settings?.full_attendance_shifts ?? 3))
   const fullBonus = Math.max(0, Number(settings?.full_attendance_bonus ?? 0))
 
-  const dailyShiftTask = (tasks ?? []).find(t => t?.period === "daily" && t?.metric === "shifts")
+  const dailyShiftTask =
+    (tasks ?? []).find(t => t?.period === "daily" && t?.metric === "shifts" && Number(t?.target) >= 3) ??
+    (tasks ?? []).find(t => t?.period === "daily" && t?.metric === "shifts")
   const summedDailyCount = (jobs ?? []).reduce((acc, item) => acc + Math.max(0, Number(item?.daily_count || 0)), 0)
   const todayShifts = dailyShiftTask ? Math.max(0, Number(dailyShiftTask.progress || 0)) : summedDailyCount
   const fullTask = (tasks ?? []).find(t => t?.period === "daily" && t?.metric === "full_attendance")
@@ -103,13 +129,29 @@ export function estimateMilestoneContributionQuota({ netPayQuota = 0, job, tasks
       extra += Math.min(0.25, Number(job.skill_exp) / (target * 200)) * reward
     }
   }
+
+  for (const ach of achievements ?? []) {
+    if (!ach || ach.enabled === false || ach.unlocked) continue
+    const reward = Math.max(0, Number(ach.reward || 0))
+    const target = Math.max(1, Number(ach.target || 1))
+    const progress = Math.max(0, Number(ach.progress || 0))
+    if (!(reward > 0) || progress >= target) continue
+
+    if (ach.metric === "shifts") {
+      extra += reward / Math.max(1, target - progress)
+    } else if (ach.metric === "full_attendance" && fullTarget > 0 && todayShifts < fullTarget && !fullAlreadyDone) {
+      extra += reward / (Math.max(1, target - progress) * Math.max(1, fullTarget - todayShifts))
+    } else if (ach.metric === "earnings" && netPayQuota > 0) {
+      extra += Math.min(1, netPayQuota / Math.max(1, target - progress)) * reward
+    }
+  }
   return extra
 }
 
 /**
  * 全局最大收益选班器：
- * 综合「单班税后净薪 + 夜班固定补贴 + 技能加成 + 每日全勤奖/日周任务里程碑边际奖励」与
- * 「班次时长 + 体力恢复速率 + 是否可由高产低耗班次无缝回血（零空窗）」计算真实等效时薪，挑选赚最多钱的 (岗位, 班次) 组合。
+ * 综合「单班税后净薪 + 夜班固定补贴 + 技能加成 + 每日全勤奖/日周任务/成就边际奖励」与
+ * 「班次时长（含 0 秒立即完成工种）+ 体力恢复速率 + 高产低耗班次零空窗回血组合」挑选赚最多钱的 (岗位, 班次)。
  */
 export function pickBestShiftPlan({
   jobs = [],
@@ -118,6 +160,7 @@ export function pickBestShiftPlan({
   skills = [],
   settings = {},
   tasks = [],
+  achievements = [],
   nowSec = Math.floor(Date.now() / 1000),
   allowAutoApply = true,
 }) {
@@ -142,7 +185,8 @@ export function pickBestShiftPlan({
     if (reqSkill && userLevel < reqLevel) continue
     if (Number(job.daily_limit || 0) > 0 && Number(job.daily_count || 0) >= Number(job.daily_limit)) continue
     if (Number(job.cooldown_until || 0) > nowSec) continue
-    if (!(Number(job.duration_sec) > 0)) continue
+    const rawDuration = Number(job.duration_sec ?? -1)
+    if (!Number.isFinite(rawDuration) || rawDuration < 0) continue
     eligibleJobs.push(job)
   }
 
@@ -150,10 +194,10 @@ export function pickBestShiftPlan({
 
   let minSurplusStartCost = Number.POSITIVE_INFINITY
   for (const job of eligibleJobs) {
-    const durationSec = Number(job.duration_sec)
+    const rawDuration = Math.max(0, Number(job.duration_sec || 0))
     for (const shift of shiftsToTry) {
       const cost = effectiveStaminaCost(job, shift)
-      const regenDuringShift = regenSec > 0 ? durationSec / regenSec : Number.POSITIVE_INFINITY
+      const regenDuringShift = regenSec > 0 ? rawDuration / regenSec : (cost === 0 ? 0 : -1)
       if (cost <= regenDuringShift && cost < minSurplusStartCost) {
         minSurplusStartCost = cost
       }
@@ -162,7 +206,8 @@ export function pickBestShiftPlan({
 
   let best = null
   for (const job of eligibleJobs) {
-    const durationSec = Number(job.duration_sec)
+    const rawDuration = Math.max(0, Number(job.duration_sec || 0))
+    const calcDurationSec = Math.max(1, rawDuration)
     const dailyLimit = Number(job.daily_limit || 0)
     const nextDailyCount = Number(job.daily_count || 0) + 1
     const stillAvailableAfter = !(dailyLimit > 0 && nextDailyCount >= dailyLimit) && !(Number(job.cooldown_sec || 0) > 0)
@@ -185,24 +230,23 @@ export function pickBestShiftPlan({
         netPayQuota: netPay,
         job,
         tasks,
+        achievements,
         settings,
         jobs,
       })
       const totalExpectedQuota = netPay + milestoneQuota
 
-      const regenDuringShift = regenSec > 0 ? durationSec / regenSec : 0
+      const regenDuringShift = regenSec > 0 ? rawDuration / regenSec : 0
       const staminaAfter = regenSec > 0 ? Math.min(staminaMax, stamina - cost + regenDuringShift) : stamina - cost
 
-      let effectiveCycleSec = durationSec
+      let effectiveCycleSec = calcDurationSec
       if (regenSec > 0) {
         if (Number.isFinite(minSurplusStartCost)) {
-          // 存在可边赚钱边回血的永续班次（如夜班低耗工种）：只要结算后体力足够衔接该班次即无空窗等待
           const deficitToSurplus = Math.max(0, minSurplusStartCost - staminaAfter)
-          effectiveCycleSec = durationSec + deficitToSurplus * regenSec
+          effectiveCycleSec = Math.max(1, rawDuration + deficitToSurplus * regenSec)
         } else {
-          // 所有可用班次均净消耗体力：兼顾下一班强制回体等待与稳态体力再生周期
           const deficitToNext = Number.isFinite(minNextCost) ? Math.max(0, minNextCost - staminaAfter) : 0
-          effectiveCycleSec = Math.max(durationSec + deficitToNext * regenSec, cost * regenSec)
+          effectiveCycleSec = Math.max(calcDurationSec + deficitToNext * regenSec, cost * regenSec)
         }
       }
 
@@ -215,10 +259,10 @@ export function pickBestShiftPlan({
         (Math.abs(score - best.score) <= 1e-6 && steadyHourlyQuota > best.steadyHourlyQuota + 1e-6) ||
         (Math.abs(score - best.score) <= 1e-6 &&
           Math.abs(steadyHourlyQuota - best.steadyHourlyQuota) <= 1e-6 &&
-          durationSec < Number(best.job.duration_sec)) ||
+          rawDuration < Math.max(0, Number(best.job.duration_sec || 0))) ||
         (Math.abs(score - best.score) <= 1e-6 &&
           Math.abs(steadyHourlyQuota - best.steadyHourlyQuota) <= 1e-6 &&
-          durationSec === Number(best.job.duration_sec) &&
+          rawDuration === Math.max(0, Number(best.job.duration_sec || 0)) &&
           cost < best.cost)
 
       if (better) {
@@ -237,6 +281,198 @@ export function pickBestShiftPlan({
     }
   }
   return best
+}
+
+/**
+ * 判断并挑选值得用「银行活期打工收入」进修的最高性价比培训课程：
+ * 1. 若存在「信誉已达标但仅差技能等级、且解锁后预估稳态净时薪高于当前最优班次」的高薪新岗位，优先定向进修该技能；
+ * 2. 若存在未达标的周期性技能任务（如每周 `weekly_skill_3` 任意技能 3 级领 +$5.00/周），
+ *    在单位经验价格最低的课程中，集中攻克同一个技能直至达标（同价优先选已投入经验最多、且能顺带解锁未入职新工种的技能，如 `体力` 顺手解锁外卖骑手）；
+ * 3. 一旦达标立即停止进修，绝不为一次性低回报消耗额外工资，也绝不动用 API 钱包本金。
+ */
+export function pickBestSkillCourseToTrain({
+  courses = [],
+  skills = [],
+  tasks = [],
+  jobs = [],
+  shiftTypes = [],
+  profile = {},
+  settings = {},
+}) {
+  const validCourses = (courses ?? []).filter(
+    c => c && c.enabled !== false && Number.isSafeInteger(c.id) && Number(c.cost) > 0 && Number(c.exp) > 0 && c.skill_type,
+  )
+  if (!validCourses.length) return null
+
+  const maxLevelCap = Math.max(1, Number(settings?.skill_max_level ?? 10))
+  const skillState = new Map()
+  for (const s of skills ?? []) {
+    if (s?.skill_type) {
+      skillState.set(s.skill_type, {
+        level: Math.max(0, Number(s.level ?? 0)),
+        exp: Math.max(0, Number(s.exp ?? 0)),
+      })
+    }
+  }
+
+  // Cheapest course per EXP for each skill_type (tie-break by smaller single-purchase cost)
+  const bestCourseBySkill = new Map()
+  for (const course of validCourses) {
+    const unitCost = Number(course.cost) / Number(course.exp)
+    const prev = bestCourseBySkill.get(course.skill_type)
+    if (
+      !prev ||
+      unitCost < prev.unitCost - 1e-6 ||
+      (Math.abs(unitCost - prev.unitCost) <= 1e-6 && Number(course.cost) < Number(prev.course.cost))
+    ) {
+      bestCourseBySkill.set(course.skill_type, { course, unitCost })
+    }
+  }
+
+  const reputation = Number(profile?.reputation ?? 0)
+  const currentBest = pickBestShiftPlan({
+    jobs,
+    shiftTypes,
+    profile: { ...profile, stamina: Math.max(Number(profile?.stamina ?? 0), Number(settings?.stamina_max ?? 50)) },
+    skills,
+    settings,
+  })
+  const baselineSteadyRate = currentBest?.steadyHourlyQuota ?? 0
+
+  // 1. Check if any locked job has strictly higher steady hourly pay once its skill requirement is trained
+  let bestJobUnlock = null
+  for (const job of jobs ?? []) {
+    if (!job || job.enabled === false || job.hired) continue
+    if (Number(job.min_reputation || 0) > reputation) continue
+    const reqSkill = String(job.required_skill_type || "")
+    const reqLevel = Math.min(maxLevelCap, Math.max(0, Number(job.required_skill_level || 0)))
+    const curLevel = skillState.get(reqSkill)?.level ?? 0
+    if (!reqSkill || curLevel >= reqLevel) continue
+    const courseOption = bestCourseBySkill.get(reqSkill)
+    if (!courseOption) continue
+
+    const hypoSkills = [
+      ...(skills ?? []).filter(s => s?.skill_type !== reqSkill),
+      { skill_type: reqSkill, level: reqLevel },
+    ]
+    const hypoPlan = pickBestShiftPlan({
+      jobs: [{ ...job, hired: true, can_apply: false }],
+      shiftTypes,
+      profile: { ...profile, stamina: Math.max(Number(profile?.stamina ?? 0), Number(settings?.stamina_max ?? 50)) },
+      skills: hypoSkills,
+      settings,
+    })
+    if (hypoPlan && hypoPlan.steadyHourlyQuota > baselineSteadyRate * 1.05) {
+      if (!bestJobUnlock || hypoPlan.steadyHourlyQuota > bestJobUnlock.rate) {
+        bestJobUnlock = {
+          course: courseOption.course,
+          skillType: reqSkill,
+          currentLevel: curLevel,
+          targetLevel: reqLevel,
+          rate: hypoPlan.steadyHourlyQuota,
+          reason: `解锁高薪工种「${job.name}」`,
+        }
+      }
+    }
+  }
+  if (bestJobUnlock) return bestJobUnlock
+
+  // 2. Check recurring skill_level tasks (e.g. weekly_skill_3: +$5.00/week passive bonus!)
+  const recurringSkillTasks = (tasks ?? []).filter(
+    t => t && t.enabled !== false && (t.period === "weekly" || t.period === "daily") && t.metric === "skill_level",
+  )
+  if (!recurringSkillTasks.length) return null
+
+  const targetLevel = Math.min(
+    maxLevelCap,
+    Math.max(0, ...recurringSkillTasks.map(t => Number(t.target || 0))),
+  )
+  const currentMaxLevel = Math.max(0, ...[...skillState.values()].map(s => s.level))
+  if (!(targetLevel > 0) || currentMaxLevel >= targetLevel) return null
+
+  const candidates = []
+  for (const [skillType, { course, unitCost }] of bestCourseBySkill.entries()) {
+    const state = skillState.get(skillType) ?? { level: 0, exp: 0 }
+    if (state.level >= targetLevel) continue
+
+    const unlockedJobs = (jobs ?? []).filter(
+      j =>
+        j &&
+        j.enabled !== false &&
+        !j.hired &&
+        j.required_skill_type === skillType &&
+        Number(j.min_reputation || 0) <= reputation &&
+        Number(j.required_skill_level || 0) > state.level &&
+        Number(j.required_skill_level || 0) <= targetLevel,
+    )
+    const maxUnlockedJobPay = unlockedJobs.reduce(
+      (max, j) => Math.max(max, estimateShiftNetQuota(j, { pay_multiplier_bps: 10_000, bonus: 0 })),
+      0,
+    )
+
+    candidates.push({
+      course,
+      skillType,
+      unitCost,
+      investedScore: state.level * 100_000 + state.exp,
+      unlockCount: unlockedJobs.length,
+      maxUnlockedJobPay,
+      currentLevel: state.level,
+      targetLevel,
+    })
+  }
+  if (!candidates.length) return null
+
+  const minUnitCost = Math.min(...candidates.map(c => c.unitCost))
+  // If user already started investing EXP/levels into a skill whose course cost is reasonable (<= 1.25x min), finish it first;
+  // otherwise pick among the cheapest unitCost courses, preferring one that also unlocks unhired jobs!
+  candidates.sort((a, b) => {
+    const aCheap = a.unitCost <= minUnitCost * 1.02
+    const bCheap = b.unitCost <= minUnitCost * 1.02
+    if (a.investedScore > 0 || b.investedScore > 0) {
+      const aReasonable = a.unitCost <= minUnitCost * 1.25
+      const bReasonable = b.unitCost <= minUnitCost * 1.25
+      if (aReasonable && bReasonable && a.investedScore !== b.investedScore) {
+        return b.investedScore - a.investedScore
+      }
+    }
+    if (aCheap !== bCheap) return aCheap ? -1 : 1
+    if (a.investedScore !== b.investedScore) return b.investedScore - a.investedScore
+    if (a.unlockCount !== b.unlockCount) return b.unlockCount - a.unlockCount
+    if (a.maxUnlockedJobPay !== b.maxUnlockedJobPay) return b.maxUnlockedJobPay - a.maxUnlockedJobPay
+    return Number(a.course.cost) - Number(b.course.cost)
+  })
+
+  const chosen = candidates[0]
+  return {
+    course: chosen.course,
+    skillType: chosen.skillType,
+    currentLevel: chosen.currentLevel,
+    targetLevel: chosen.targetLevel,
+    reason: `冲击周常 ${chosen.targetLevel} 级技能奖`,
+  }
+}
+
+export function needsSkillTrainingCheck({ overview, jobs = [] }) {
+  const skills = overview?.skills ?? []
+  const tasks = overview?.tasks ?? []
+  const maxSkillLevel = Math.max(0, ...skills.map(s => Number(s?.level ?? 0)))
+  const hasUnmetSkillTask = tasks.some(
+    t => t && t.enabled !== false && (t.period === "weekly" || t.period === "daily") && t.metric === "skill_level" && maxSkillLevel < Number(t.target || 0),
+  )
+  if (hasUnmetSkillTask) return true
+
+  const reputation = Number(overview?.profile?.reputation ?? 0)
+  const skillMap = new Map(skills.map(s => [s.skill_type, Number(s.level ?? 0)]))
+  return (jobs ?? []).some(
+    j =>
+      j &&
+      j.enabled !== false &&
+      !j.hired &&
+      Number(j.min_reputation || 0) <= reputation &&
+      j.required_skill_type &&
+      (skillMap.get(j.required_skill_type) ?? 0) < Number(j.required_skill_level || 0),
+  )
 }
 
 /**
@@ -271,6 +507,23 @@ export async function autoHireEligibleJobs({ api, token, userId, jobs = [], sign
     }
   }
   return { jobs: refreshed, hiredJobs, failedInterviews }
+}
+
+async function claimAvailableTasks({ api, token, userId, fallbackTasks = [], signal }) {
+  const tasks = await api.workTasks(token, userId, signal).catch(() => fallbackTasks)
+  let claimedQuota = 0
+  let claimedCount = 0
+  for (const task of tasks ?? []) {
+    if (task?.claimable && !task?.claimed && Number.isSafeInteger(task.id)) {
+      try {
+        const res = await api.workClaimTask(token, userId, task.id, signal)
+        const reward = Math.max(0, Number(res?.reward ?? task.reward ?? 0))
+        claimedQuota += reward
+        claimedCount += 1
+      } catch {}
+    }
+  }
+  return { claimedQuota, claimedCount }
 }
 
 export function buildWorkUsageWindows({
@@ -336,6 +589,13 @@ export function buildWorkUsageWindows({
         ? `任务 ${dailyClaimed}/${dailyTasks.length} (${dailyClaimable}待领)`
         : `任务 ${dailyClaimed}/${dailyTasks.length}`,
     )
+  }
+
+  const topSkill = [...(workInfo.skills ?? [])]
+    .filter(s => Number(s?.level) > 0 || Number(s?.exp) > 0)
+    .sort((a, b) => Number(b.level || 0) - Number(a.level || 0) || Number(b.exp || 0) - Number(a.exp || 0))[0]
+  if (topSkill && Number(topSkill.level) > 0) {
+    parts.push(`${skillTypeLabel(topSkill.skill_type)} Lv.${topSkill.level}`)
   }
 
   windows.push({
@@ -442,17 +702,21 @@ export async function runWorkAutomation({
   autoStartShift = true,
   autoHireJobs = true,
   autoClaimTasks = true,
+  autoTrainSkills = true,
   autoWithdrawToWallet = true,
   qqVerified = true,
   signal,
 }) {
-  const nowSec = Math.floor(nowMs / 1000)
+  let nowSec = Math.floor(nowMs / 1000)
   const summary = {
     enabled: true,
+    transientError: false,
     ineligibleReason: "",
     shiftClaimedQuota: 0,
     tasksClaimedQuota: 0,
     tasksClaimedCount: 0,
+    trainedCoursesCount: 0,
+    trainedSpentQuota: 0,
     withdrawnQuota: 0,
     hiredJobs: [],
     startedShift: null,
@@ -476,14 +740,16 @@ export async function runWorkAutomation({
     overview = await api.workOverview(token, userId, signal)
   } catch (err) {
     summary.enabled = false
+    summary.transientError = true
     summary.ineligibleReason = err?.message || "打工中心暂不可用"
     return summary
   }
 
   let active = overview?.active_shift ?? null
 
-  // 1. Settle finished active shift
-  if (active && Number(active.ends_at) > 0 && nowSec >= Number(active.ends_at)) {
+  async function settleActiveIfDue() {
+    nowSec = Math.floor(Date.now() / 1000)
+    if (!active || !(Number(active.ends_at) >= 0) || nowSec < Number(active.ends_at)) return false
     const prevTitle = shiftTypeLabel(overview?.shift_types, active.shift_type)
       ? `${active.job_name || "打工"}·${shiftTypeLabel(overview?.shift_types, active.shift_type)}`
       : (active.job_name || "打工")
@@ -495,11 +761,104 @@ export async function runWorkAutomation({
     summary.notes.push(`结算「${prevTitle}」+$${quotaToUsd(netPay, quotaPerUnit).toFixed(2)}${bonusNote}`)
     overview = await api.workOverview(token, userId, signal)
     active = overview?.active_shift ?? null
+    return true
   }
 
-  // 2. Auto-apply / interview into all newly unlocked jobs & start optimal money-making shift
+  // 1. Settle finished active shift
+  await settleActiveIfDue()
+
+  // 2. Claim any already-completed daily/weekly tasks so rewards enter Bank Checking first
+  if (autoClaimTasks) {
+    const firstClaim = await claimAvailableTasks({
+      api,
+      token,
+      userId,
+      fallbackTasks: overview?.tasks ?? [],
+      signal,
+    })
+    summary.tasksClaimedQuota += firstClaim.claimedQuota
+    summary.tasksClaimedCount += firstClaim.claimedCount
+    if (firstClaim.claimedCount > 0) {
+      overview = await api.workOverview(token, userId, signal).catch(() => overview)
+    }
+  }
+
+  // Load jobs once if we need hiring, training evaluation, or starting shifts
+  let jobs = null
+  if (!active && (autoStartShift || autoHireJobs || autoTrainSkills)) {
+    jobs = await api.workJobs(token, userId, signal)
+  }
+
+  // 3. Auto-train high-ROI skill from Bank Checking wages ONLY (never touches API Wallet)
+  //    Unlocks weekly_skill_3 (+$5.00/week recurring!) and skill-gated jobs along the way
+  if (autoTrainSkills && typeof api.workCourses === "function" && typeof api.workTrain === "function") {
+    const checkJobs = jobs ?? []
+    if (needsSkillTrainingCheck({ overview, jobs: checkJobs })) {
+      try {
+        const bank = await api.bankOverview(token, userId, signal)
+        const checkingAcc = (bank?.accounts ?? []).find(a => a?.account_type === "checking" && a?.status === "active")
+        let checkingAvailable = Math.floor(
+          Math.max(0, Number(checkingAcc ? checkingAcc.balance - (checkingAcc.frozen || 0) : bank?.assets?.checking ?? 0)),
+        )
+        if (checkingAvailable > 0) {
+          const courses = await api.workCourses(token, userId, signal).catch(() => [])
+          let trainedSkill = ""
+          let beforeLevel = 0
+          for (let step = 0; step < 8 && checkingAvailable > 0; step++) {
+            const trainPlan = pickBestSkillCourseToTrain({
+              courses,
+              skills: overview?.skills ?? [],
+              tasks: overview?.tasks ?? [],
+              jobs: checkJobs,
+              shiftTypes: overview?.shift_types ?? [],
+              profile: overview?.profile ?? {},
+              settings: overview?.settings ?? {},
+            })
+            if (!trainPlan || checkingAvailable < Number(trainPlan.course.cost)) break
+            if (!trainedSkill) {
+              trainedSkill = trainPlan.skillType
+              beforeLevel = trainPlan.currentLevel
+            }
+            await api.workTrain(token, userId, trainPlan.course.id, signal)
+            const cost = Math.floor(Number(trainPlan.course.cost))
+            checkingAvailable -= cost
+            summary.trainedSpentQuota += cost
+            summary.trainedCoursesCount += 1
+            overview = await api.workOverview(token, userId, signal)
+          }
+          if (summary.trainedCoursesCount > 0) {
+            const afterSkill = (overview?.skills ?? []).find(s => s?.skill_type === trainedSkill)
+            const afterLevel = Number(afterSkill?.level ?? beforeLevel)
+            const levelNote = afterLevel > beforeLevel ? ` (${skillTypeLabel(trainedSkill)} Lv.${beforeLevel}→Lv.${afterLevel})` : ""
+            summary.notes.push(
+              `活期进修 ×${summary.trainedCoursesCount} (-$${quotaToUsd(summary.trainedSpentQuota, quotaPerUnit).toFixed(2)})${levelNote}`,
+            )
+            // Refresh jobs in case new skill level unlocked a job (e.g. 外卖骑手 physical Lv.1)!
+            if (jobs) jobs = await api.workJobs(token, userId, signal).catch(() => jobs)
+            // Immediately claim newly unlocked weekly_skill_3 (+$5.00) if reached!
+            if (autoClaimTasks) {
+              const postTrainClaim = await claimAvailableTasks({
+                api,
+                token,
+                userId,
+                fallbackTasks: overview?.tasks ?? [],
+                signal,
+              })
+              summary.tasksClaimedQuota += postTrainClaim.claimedQuota
+              summary.tasksClaimedCount += postTrainClaim.claimedCount
+              if (postTrainClaim.claimedCount > 0) {
+                overview = await api.workOverview(token, userId, signal).catch(() => overview)
+              }
+            }
+          }
+        }
+      } catch {}
+    }
+  }
+
+  // 4. Auto-apply / interview into all newly unlocked jobs & start optimal shift (supports 0-sec instant shifts!)
   if (!active && (autoStartShift || autoHireJobs)) {
-    let jobs = await api.workJobs(token, userId, signal)
+    if (!jobs) jobs = await api.workJobs(token, userId, signal)
     if (autoHireJobs) {
       const hireOutcome = await autoHireEligibleJobs({ api, token, userId, jobs, signal })
       jobs = hireOutcome.jobs
@@ -513,50 +872,86 @@ export async function runWorkAutomation({
     }
 
     if (autoStartShift) {
-      const plan = pickBestShiftPlan({
-        jobs,
-        shiftTypes: overview?.shift_types ?? [],
-        profile: overview?.profile ?? {},
-        skills: overview?.skills ?? [],
-        settings: overview?.settings ?? {},
-        tasks: overview?.tasks ?? [],
-        nowSec,
-        allowAutoApply: true,
-      })
-      if (plan) {
+      for (let loop = 0; loop < MAX_INSTANT_SHIFTS_PER_CYCLE && !active; loop++) {
+        if (loop > 0) {
+          jobs = await api.workJobs(token, userId, signal)
+        }
+        nowSec = Math.floor(Date.now() / 1000)
+        const plan = pickBestShiftPlan({
+          jobs,
+          shiftTypes: overview?.shift_types ?? [],
+          profile: overview?.profile ?? {},
+          skills: overview?.skills ?? [],
+          settings: overview?.settings ?? {},
+          tasks: overview?.tasks ?? [],
+          achievements: overview?.achievements ?? [],
+          nowSec,
+          allowAutoApply: true,
+        })
+        if (!plan) {
+          const applicable = jobs.filter(j => j?.enabled !== false && (j.hired || (j.can_apply && !j.interview_required)))
+          const minCost = applicable.length ? Math.min(...applicable.map(j => Math.max(1, Number(j.stamina_cost || 0)))) : 0
+          const curStamina = Number(overview?.profile?.stamina ?? 0)
+          const regenSec = Number(overview?.settings?.stamina_regen_seconds ?? 0)
+          if (minCost > curStamina && regenSec > 0) {
+            summary.nextWakeMs = Date.now() + (minCost - curStamina) * regenSec * 1000 + 3_000
+          }
+          const nextCooldownSec = jobs
+            .filter(j => j?.enabled !== false && (j.hired || j.can_apply !== false))
+            .map(j => Number(j.cooldown_until || 0))
+            .filter(t => t > nowSec)
+            .sort((a, b) => a - b)[0]
+          if (nextCooldownSec) {
+            const cdMs = nextCooldownSec * 1000 + 2_000
+            summary.nextWakeMs = summary.nextWakeMs ? Math.min(summary.nextWakeMs, cdMs) : cdMs
+          }
+          break
+        }
+
         if (plan.needsApply) {
           await api.workApply(token, userId, plan.job.id, signal)
         }
         const started = await api.workStart(token, userId, plan.job.id, plan.shift.code, signal)
         const shiftObj = started?.shift ?? started?.active_shift ?? started
         overview = await api.workOverview(token, userId, signal)
-        active = overview?.active_shift ?? (shiftObj?.ends_at ? shiftObj : null)
+        active = overview?.active_shift ?? (shiftObj?.ends_at !== undefined ? shiftObj : null)
         const shiftName = plan.shift.name || shiftTypeLabel(overview?.shift_types, plan.shift.code) || plan.shift.code
         summary.startedShift = {
           jobName: active?.job_name || plan.job.name,
           shiftName,
           endsAtMs: Number(active?.ends_at || 0) * 1000,
         }
+
+        // If this was an instant 0-second shift (ends_at <= now), settle it immediately and continue!
+        if (active && Number(active.ends_at) <= Math.floor(Date.now() / 1000)) {
+          await settleActiveIfDue()
+          continue
+        }
+
         summary.notes.push(`开启最优班次「${plan.job.name}·${shiftName}」`)
-      } else {
-        const applicable = jobs.filter(j => j?.enabled !== false && (j.hired || (j.can_apply && !j.interview_required)))
-        const minCost = applicable.length ? Math.min(...applicable.map(j => Math.max(1, Number(j.stamina_cost || 0)))) : 0
-        const curStamina = Number(overview?.profile?.stamina ?? 0)
-        const regenSec = Number(overview?.settings?.stamina_regen_seconds ?? 0)
-        if (minCost > curStamina && regenSec > 0) {
-          summary.nextWakeMs = nowMs + (minCost - curStamina) * regenSec * 1000 + 5_000
-        }
-        const nextCooldownSec = jobs
-          .filter(j => j?.enabled !== false && (j.hired || j.can_apply !== false))
-          .map(j => Number(j.cooldown_until || 0))
-          .filter(t => t > nowSec)
-          .sort((a, b) => a - b)[0]
-        if (nextCooldownSec) {
-          const cdMs = nextCooldownSec * 1000 + 3_000
-          summary.nextWakeMs = summary.nextWakeMs ? Math.min(summary.nextWakeMs, cdMs) : cdMs
-        }
+        break
       }
     }
+  }
+
+  // Claim any tasks unlocked by instant shifts
+  if (autoClaimTasks && summary.shiftClaimedQuota > 0) {
+    const finalClaim = await claimAvailableTasks({
+      api,
+      token,
+      userId,
+      fallbackTasks: overview?.tasks ?? [],
+      signal,
+    })
+    summary.tasksClaimedQuota += finalClaim.claimedQuota
+    summary.tasksClaimedCount += finalClaim.claimedCount
+    if (finalClaim.claimedCount > 0) {
+      overview = await api.workOverview(token, userId, signal).catch(() => overview)
+    }
+  }
+
+  if (summary.tasksClaimedCount > 0) {
+    summary.notes.push(`领任务奖 ${summary.tasksClaimedCount} 项 +$${quotaToUsd(summary.tasksClaimedQuota, quotaPerUnit).toFixed(2)}`)
   }
 
   if (active && Number(active.ends_at) > 0) {
@@ -567,29 +962,10 @@ export async function runWorkAutomation({
       shiftLabel: shiftTypeLabel(overview?.shift_types, active.shift_type),
       endsAtMs: Number(active.ends_at) * 1000,
     }
-    summary.nextWakeMs = Math.max(nowMs + 5_000, Number(active.ends_at) * 1000 + 3_000)
+    summary.nextWakeMs = Math.max(Date.now() + 2_000, Number(active.ends_at) * 1000 + 2_000)
   }
 
-  // 3. Claim any completed daily/weekly work tasks
-  if (autoClaimTasks) {
-    const tasks = await api.workTasks(token, userId, signal).catch(() => overview?.tasks ?? [])
-    for (const task of tasks) {
-      if (task?.claimable && !task?.claimed && Number.isSafeInteger(task.id)) {
-        try {
-          const res = await api.workClaimTask(token, userId, task.id, signal)
-          const reward = Math.max(0, Number(res?.reward ?? task.reward ?? 0))
-          summary.tasksClaimedQuota += reward
-          summary.tasksClaimedCount += 1
-        } catch {}
-      }
-    }
-    if (summary.tasksClaimedCount > 0) {
-      summary.notes.push(`领任务奖 ${summary.tasksClaimedCount} 项 +$${quotaToUsd(summary.tasksClaimedQuota, quotaPerUnit).toFixed(2)}`)
-      overview = await api.workOverview(token, userId, signal).catch(() => overview)
-    }
-  }
-
-  // 4. Withdraw bank checking balance (where work wages & task rewards land) to API wallet
+  // 5. Withdraw all remaining Bank Checking balance (wages, full-attendance bonus, task & achievement rewards) to API wallet
   if (autoWithdrawToWallet) {
     try {
       const bank = await api.bankOverview(token, userId, signal)
@@ -619,10 +995,10 @@ export async function runFullCheckinAndWork({
   nowMs = Date.now(),
   quotaPerUnit = DEFAULT_QUOTA_PER_UNIT,
   enableWork = true,
+  autoTrainSkills = true,
   autoWithdrawToWallet = true,
   signal,
 }) {
-  const day = shanghaiDay(nowMs)
   let checkinResult
   let checkinError
   try {
@@ -647,30 +1023,40 @@ export async function runFullCheckinAndWork({
       api,
       token,
       userId,
-      nowMs,
+      nowMs: Date.now(),
       quotaPerUnit,
       autoStartShift: true,
       autoHireJobs: true,
       autoClaimTasks: true,
+      autoTrainSkills,
       autoWithdrawToWallet,
       qqVerified,
       signal,
     })
   }
 
+  const finishNowMs = Date.now()
+  const finishDay = shanghaiDay(finishNowMs)
+  const midnightWakeMs = finishDay.resetsAt + MIDNIGHT_BUFFER_MS
+
   if (checkinError && (!workResult || !workResult.enabled)) {
     return {
       outcome: "failed",
-      until: nowMs + RETRY_MS,
+      until: finishNowMs + RETRY_MS,
       message: checkinError.message || "签到失败",
     }
   }
 
   const checkinUsd = Number(checkinResult?.creditUsd ?? 0)
-  const workEarnedQuota = Number(workResult?.shiftClaimedQuota ?? 0) + Number(workResult?.tasksClaimedQuota ?? 0)
-  const workUsd = workResult?.withdrawnQuota > 0
-    ? quotaToUsd(workResult.withdrawnQuota, quotaPerUnit)
-    : quotaToUsd(workEarnedQuota, quotaPerUnit)
+  const workNetEarnedQuota = Math.max(
+    0,
+    Number(workResult?.shiftClaimedQuota ?? 0) +
+      Number(workResult?.tasksClaimedQuota ?? 0) -
+      Number(workResult?.trainedSpentQuota ?? 0),
+  )
+  const workUsd = autoWithdrawToWallet
+    ? quotaToUsd(workResult?.withdrawnQuota ?? 0, quotaPerUnit)
+    : quotaToUsd(workNetEarnedQuota, quotaPerUnit)
   const totalCredit = Number((checkinUsd + workUsd).toFixed(4))
 
   const parts = []
@@ -681,7 +1067,7 @@ export async function runFullCheckinAndWork({
   if (workResult) {
     if (workResult.notes.length) parts.push(...workResult.notes)
     else if (workResult.activeShift) {
-      const minsLeft = Math.max(1, Math.ceil((workResult.activeShift.endsAtMs - nowMs) / 60_000))
+      const minsLeft = Math.max(1, Math.ceil((workResult.activeShift.endsAtMs - finishNowMs) / 60_000))
       const title = workResult.activeShift.shiftLabel
         ? `${workResult.activeShift.jobName}·${workResult.activeShift.shiftLabel}`
         : workResult.activeShift.jobName
@@ -691,18 +1077,20 @@ export async function runFullCheckinAndWork({
     }
   }
 
-  let until = day.resetsAt
-  if (checkinError) {
-    until = nowMs + RETRY_MS
-  } else if (workResult?.nextWakeMs && workResult.nextWakeMs > nowMs) {
-    until = Math.min(day.resetsAt, workResult.nextWakeMs)
+  let until = midnightWakeMs
+  if (checkinError || workResult?.transientError) {
+    until = finishNowMs + RETRY_MS
+  } else if (workResult?.nextWakeMs && workResult.nextWakeMs > finishNowMs) {
+    until = Math.min(midnightWakeMs, workResult.nextWakeMs)
   }
+  until = Math.max(finishNowMs + MIN_ROLLING_HOLD_MS, until)
 
   const claimedAnything =
     checkinResult?.status === "claimed" ||
     totalCredit > 0 ||
     Boolean(workResult?.startedShift) ||
-    Boolean(workResult?.hiredJobs?.length)
+    Boolean(workResult?.hiredJobs?.length) ||
+    Boolean(workResult?.trainedCoursesCount > 0)
 
   const streak = workResult?.streak || 0
   return {

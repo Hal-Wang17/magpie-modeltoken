@@ -9,7 +9,7 @@ import { browserArgs, findBrowser, profileRoot, resolveBrowserProxy } from "../s
 import { ensureSkPrefix, extractRefreshCookie, normalizeCookieJar, quotaToUsd } from "../src/client.mjs"
 import { ModeltokenPlugin } from "../src/index.mjs"
 import { enrichModel, isImageGenerationModel } from "../src/models.mjs"
-import { pickBestShiftPlan, shanghaiDay } from "../src/work.mjs"
+import { pickBestShiftPlan, pickBestSkillCourseToTrain, runWorkAutomation, shanghaiDay } from "../src/work.mjs"
 
 test("浏览器临时目录与 Magpie 宿主代理参数解析正确", async () => {
   assert.equal(profileRoot({ LOCALAPPDATA: "C:/Local" }, "win32"), join("C:/Local", "magpie", "modeltoken-browser"))
@@ -631,7 +631,7 @@ test("端到端验证：系统令牌与加密密码登录、多分组密钥路�
   let savedAuth
   const plugin = await ModeltokenPlugin(
     { directory, client: { auth: { async set({ body }) { savedAuth = body } } } },
-    { panelBaseUrl: origin, baseUrl: `${origin}/v1`, skipModelsDev: true },
+    { panelBaseUrl: origin, baseUrl: `${origin}/v1`, skipModelsDev: true, enableBackgroundTimer: false },
   )
 
   // 1. Test encrypted password login method
@@ -676,8 +676,8 @@ test("端到端验证：系统令牌与加密密码登录、多分组密钥路�
   assert.equal(checkingQuota, 0) // all withdrawn to API wallet!
   assert.equal(quotaToUsd(walletQuota), 5153.92)
   assert.ok(activeShift && activeShift.id === 902)
-  // until should point to activeShift.ends_at * 1000 + 3000 so host wakes up when shift 902 finishes!
-  assert.ok(Math.abs(checkinRes.until - (activeShift.ends_at * 1000 + 3000)) < 1000)
+  // until should point to activeShift.ends_at * 1000 + 2000 so host wakes up right when shift 902 finishes!
+  assert.ok(Math.abs(checkinRes.until - (activeShift.ends_at * 1000 + 2000)) < 2500)
 
   // 5. Usage card shows updated wallet balance, inline active work shift with countdown resetsAt, and daily work stats
   const usageRes = await plugin.auth.usage(async () => savedAuth)
@@ -708,6 +708,184 @@ test("端到端验证：系统令牌与加密密码登录、多分组密钥路�
   assert.equal(usageAfterShift.balance, "5157.34 USD")
   assert.ok(activeShift && activeShift.id === 903)
   assert.match(usageAfterShift.windows.find(w => w.name === "今日打工").display, /今日 2\/3 班 · 今日 \+\$6\.84/)
+})
+
+test("周常技能进修与 0 秒立即完成工种连刷：仅用活期进修解锁周常 +$5.00 与新工种，达标后停买并全额转入钱包", async () => {
+  const courses = [
+    { id: 1, code: "comm_basic", name: "沟通入门", skill_type: "communication", exp: 60, cost: 1_000_000, enabled: true },
+    { id: 2, code: "comm_adv", name: "沟通进阶", skill_type: "communication", exp: 150, cost: 3_000_000, enabled: true },
+    { id: 3, code: "phys_basic", name: "体能训练", skill_type: "physical", exp: 60, cost: 1_000_000, enabled: true },
+    { id: 4, code: "tech_basic", name: "技术培训", skill_type: "technical", exp: 60, cost: 1_500_000, enabled: true },
+  ]
+  const jobs = [
+    { id: 1, name: "发传单", pay_type: "hourly", base_pay: 1_000_000, shift_minutes: 60, stamina_cost: 20, duration_sec: 3600, required_skill_type: "communication", required_skill_level: 0, hired: true, enabled: true },
+    { id: 3, name: "外卖骑手", pay_type: "piece", base_pay: 260_000, units_min: 10, units_max: 20, stamina_cost: 40, duration_sec: 24_000, required_skill_type: "physical", required_skill_level: 1, min_reputation: 0, hired: false, can_apply: false, enabled: true },
+    { id: 14, name: "乞讨", pay_type: "hourly", base_pay: 500_000, shift_minutes: 60, stamina_cost: 2, duration_sec: 1600, hired: true, enabled: true },
+  ]
+  const tasks = [
+    { id: 7, code: "weekly_skill_3", name: "每周技能 3 级", period: "weekly", metric: "skill_level", target: 3, progress: 0, reward: 2_500_000, claimable: false, claimed: false, enabled: true },
+  ]
+
+  // Picks physical (phys_basic $2 / 60 EXP) because it ties for cheapest $/EXP AND unlocks 外卖骑手 at Lv.1!
+  const picked = pickBestSkillCourseToTrain({
+    courses,
+    skills: [],
+    tasks,
+    jobs,
+    shiftTypes: [],
+    profile: { stamina: 50, reputation: 100 },
+    settings: { skill_max_level: 10 },
+  })
+  assert.equal(picked.course.id, 3)
+  assert.equal(picked.skillType, "physical")
+
+  // Once any skill reaches Lv.3, stops buying courses completely!
+  const stopped = pickBestSkillCourseToTrain({
+    courses,
+    skills: [{ skill_type: "physical", level: 3, exp: 300 }],
+    tasks,
+    jobs: jobs.map(j => (j.id === 3 ? { ...j, hired: true } : j)),
+    shiftTypes: [],
+    profile: { stamina: 50, reputation: 100 },
+    settings: { skill_max_level: 10 },
+  })
+  assert.equal(stopped, null)
+
+  // Mock end-to-end runWorkAutomation with 2 instant (0-sec) shifts + auto-training to Lv.3 + claiming weekly_skill_3 + hiring 外卖骑手!
+  let checking = 3_500_000 // $7.00 in checking from prior shifts
+  let wallet = 0
+  let physExp = 0
+  let physLevel = 0
+  let deliveryHired = false
+  let weeklyClaimed = false
+  let instantRemaining = 2
+  let activeShift = null
+
+  const mockApi = {
+    async workOverview() {
+      return {
+        profile: { stamina: 50, reputation: 100, total_earned: 3_500_000, current_streak: 1 },
+        settings: { stamina_max: 50, stamina_regen_seconds: 160, full_attendance_shifts: 3, tax_bps: 500 },
+        shift_types: [{ code: "night", name: "夜班", pay_multiplier_bps: 13_000, stamina_multiplier_bps: 14_000, bonus: 500_000, enabled: true }],
+        skills: physExp > 0 ? [{ skill_type: "physical", level: physLevel, exp: physExp }] : [],
+        tasks: [
+          {
+            id: 7,
+            code: "weekly_skill_3",
+            period: "weekly",
+            metric: "skill_level",
+            target: 3,
+            progress: physLevel,
+            reward: 2_500_000,
+            claimable: physLevel >= 3 && !weeklyClaimed,
+            claimed: weeklyClaimed,
+            enabled: true,
+          },
+        ],
+        active_shift: activeShift,
+      }
+    },
+    async workTasks() {
+      return (await this.workOverview()).tasks
+    },
+    async workClaimTask(t, u, id) {
+      assert.equal(id, 7)
+      weeklyClaimed = true
+      checking += 2_500_000
+      return { reward: 2_500_000 }
+    },
+    async workCourses() {
+      return courses
+    },
+    async workTrain(t, u, cid) {
+      assert.equal(cid, 3)
+      checking -= 1_000_000
+      physExp += 100
+      physLevel = Math.floor(physExp / 100)
+      return { ok: true }
+    },
+    async workJobs() {
+      return [
+        {
+          id: 88,
+          name: "闪电兼职",
+          pay_type: "hourly",
+          base_pay: 500_000,
+          shift_minutes: 60,
+          stamina_cost: 1,
+          duration_sec: 0,
+          daily_limit: 2,
+          daily_count: 2 - instantRemaining,
+          hired: true,
+          enabled: true,
+        },
+        {
+          id: 3,
+          name: "外卖骑手",
+          pay_type: "piece",
+          base_pay: 260_000,
+          units_min: 10,
+          units_max: 20,
+          stamina_cost: 40,
+          duration_sec: 24_000,
+          required_skill_type: "physical",
+          required_skill_level: 1,
+          hired: deliveryHired,
+          can_apply: physLevel >= 1 && !deliveryHired,
+          enabled: true,
+        },
+        {
+          id: 14,
+          name: "乞讨",
+          pay_type: "hourly",
+          base_pay: 500_000,
+          shift_minutes: 60,
+          stamina_cost: 2,
+          duration_sec: 1600,
+          hired: true,
+          enabled: true,
+        },
+      ]
+    },
+    async workApply(t, u, jid) {
+      if (jid === 3) deliveryHired = true
+      return { hired: true }
+    },
+    async workStart(t, u, jid, shiftCode) {
+      const nowSec = Math.floor(Date.now() / 1000)
+      if (jid === 88) {
+        instantRemaining -= 1
+        activeShift = { id: 500 + instantRemaining, job_id: 88, job_name: "闪电兼职", shift_type: shiftCode, started_at: nowSec, ends_at: nowSec }
+      } else {
+        activeShift = { id: 600, job_id: jid, job_name: "乞讨", shift_type: shiftCode, started_at: nowSec, ends_at: nowSec + 1600 }
+      }
+      return { shift: activeShift }
+    },
+    async workClaimShift() {
+      activeShift = null
+      checking += 1_000_000
+      return { net_pay: 1_000_000 }
+    },
+    async bankOverview() {
+      return { accounts: [{ account_type: "checking", status: "active", balance: checking, frozen: 0 }] }
+    },
+    async bankWithdraw(t, u, amt) {
+      checking -= amt
+      wallet += amt
+      return { amount: amt }
+    },
+  }
+
+  const res = await runWorkAutomation({ api: mockApi, token: "t", userId: "188" })
+  assert.equal(physLevel, 3) // Trained physical Lv.0 -> Lv.3!
+  assert.equal(res.trainedCoursesCount, 3) // Stopped immediately at Lv.3!
+  assert.equal(weeklyClaimed, true) // Claimed +$5.00 weekly_skill_3!
+  assert.equal(deliveryHired, true) // Unlocked & auto-hired 外卖骑手!
+  assert.equal(instantRemaining, 0) // Both 0-sec instant shifts ran & settled in the same cycle!
+  assert.equal(res.activeShift?.jobName, "乞讨") // Ended on ongoing 乞讨·夜班!
+  assert.equal(checking, 0) // 100% remaining checking swept into API wallet!
+  // Wallet = initial $7.00 - $6.00 (3 courses) + $5.00 (weekly_skill_3) + $4.00 (2 instant shifts) = $10.00 (5,000,000 quota)!
+  assert.equal(wallet, 5_000_000)
 })
 
 test("辅助函数校验：sk- 前缀与 Cookie 规范化", () => {

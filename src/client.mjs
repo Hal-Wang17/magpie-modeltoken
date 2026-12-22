@@ -125,7 +125,10 @@ export function siteClient(siteOrigin, apiBase, userAgent = DEFAULT_UA) {
   const origin = siteOrigin.replace(/\/+$/, "")
   const v1 = apiBase.replace(/\/+$/, "")
 
-  async function rawJson(url, { token, userId, cookieJar, extraHeaders, method = "GET", body, signal, timeoutMs = 15_000 } = {}) {
+  async function rawJson(
+    url,
+    { token, userId, cookieJar, extraHeaders, method = "GET", body, signal, timeoutMs = 20_000, retries = 1 } = {},
+  ) {
     const headers = {
       accept: "application/json",
       "cache-control": "no-cache, no-store",
@@ -136,20 +139,41 @@ export function siteClient(siteOrigin, apiBase, userAgent = DEFAULT_UA) {
       ...(body !== undefined ? { "content-type": "application/json" } : {}),
       ...(extraHeaders ?? {}),
     }
-    const response = await fetch(url, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
-      redirect: "manual",
-    })
-    let data
-    try {
-      data = await response.json()
-    } catch {
-      throw new SiteError(`模型token小店返回非 JSON 响应（HTTP ${response.status}）`, response.status)
+    const serialized = body === undefined ? undefined : JSON.stringify(body)
+    const idempotent =
+      method.toUpperCase() === "GET" ||
+      Boolean(body && typeof body === "object" && body.request_id) ||
+      /\/(?:claim|checkin|key)$/.test(url)
+    const maxAttempts = idempotent ? Math.max(1, Number(retries) + 1) : 1
+
+    let lastErr
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const response = await fetch(url, {
+          method,
+          headers,
+          body: serialized,
+          signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
+          redirect: "manual",
+        })
+        if (attempt < maxAttempts && [502, 503, 504, 522, 524].includes(response.status)) {
+          await new Promise(r => setTimeout(r, 600 * attempt))
+          continue
+        }
+        let data
+        try {
+          data = await response.json()
+        } catch {
+          throw new SiteError(`模型token小店返回非 JSON 响应（HTTP ${response.status}）`, response.status)
+        }
+        return { response, data }
+      } catch (err) {
+        lastErr = err
+        if (signal?.aborted || attempt >= maxAttempts || err instanceof SiteError) throw err
+        await new Promise(r => setTimeout(r, 600 * attempt))
+      }
     }
-    return { response, data }
+    throw lastErr
   }
 
   async function panel(path, options = {}) {
@@ -347,6 +371,21 @@ export function siteClient(siteOrigin, apiBase, userAgent = DEFAULT_UA) {
     async workTasks(token, userId, signal) {
       const data = await panel("/api/work/tasks", { token, userId, signal })
       return Array.isArray(data?.items) ? data.items : []
+    },
+
+    async workCourses(token, userId, signal) {
+      const data = await panel("/api/work/courses", { token, userId, signal })
+      return Array.isArray(data?.items) ? data.items : []
+    },
+
+    async workTrain(token, userId, courseId, signal) {
+      return await panel("/api/work/train", {
+        token,
+        userId,
+        method: "POST",
+        body: { course_id: courseId, request_id: requestId("work-train") },
+        signal,
+      })
     },
 
     async workApply(token, userId, jobId, signal) {
