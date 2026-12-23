@@ -257,6 +257,16 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
           primaryGroup: resolved.primaryGroup,
           groups: resolved.groups,
           groupKeys: resolved.groupKeys,
+          // Also mirror panel credentials inside metadata so Magpie (which strips
+          // unknown top-level fields on `type: "api"` auth records without `refresh`)
+          // preserves systemToken/panelToken/cookieJar/webLogin cleanly!
+          ...(systemToken ? { systemToken } : {}),
+          ...(panelToken ? { panelToken } : {}),
+          ...(panelExpiresAt > 0 ? { panelExpiresAt } : {}),
+          ...(cookieJar ? { cookieJar } : {}),
+          ...(sid ? { sid } : {}),
+          ...(hardExpiresAt > 0 ? { hardExpiresAt } : {}),
+          ...(webLogin ? { webLogin } : {}),
         },
       }
     })

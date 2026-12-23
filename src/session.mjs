@@ -2,20 +2,32 @@ const LEAD_MS = 60_000
 
 export function panelCredentialOf(auth) {
   if (!auth) return null
-  const systemToken = typeof auth.systemToken === "string" ? auth.systemToken.trim() : ""
-  const panelToken = typeof auth.panelToken === "string" ? auth.panelToken.trim() : ""
-  const userId = String(auth.metadata?.userId ?? auth.userId ?? "").trim()
+  const meta = auth.metadata && typeof auth.metadata === "object" ? auth.metadata : {}
+  const systemToken = typeof (auth.systemToken ?? meta.systemToken) === "string"
+    ? String(auth.systemToken ?? meta.systemToken).trim()
+    : ""
+  const panelToken = typeof (auth.panelToken ?? meta.panelToken) === "string"
+    ? String(auth.panelToken ?? meta.panelToken).trim()
+    : ""
+  const cookieJar = typeof (auth.cookieJar ?? meta.cookieJar) === "string"
+    ? String(auth.cookieJar ?? meta.cookieJar)
+    : ""
+  const sid = typeof (auth.sid ?? meta.sid) === "string"
+    ? String(auth.sid ?? meta.sid)
+    : ""
+  const webLogin = auth.webLogin ?? meta.webLogin
+  const userId = String(meta.userId ?? auth.userId ?? "").trim()
   if (systemToken) {
     return { kind: "system", token: systemToken, userId }
   }
-  if (panelToken || auth.cookieJar || auth.webLogin?.password) {
+  if (panelToken || cookieJar || webLogin?.password) {
     return {
       kind: "session",
       token: panelToken,
       userId,
-      expiresAt: Number(auth.panelExpiresAt ?? auth.expires ?? 0),
-      cookieJar: typeof auth.cookieJar === "string" ? auth.cookieJar : "",
-      sid: typeof auth.sid === "string" ? auth.sid : "",
+      expiresAt: Number(auth.panelExpiresAt ?? meta.panelExpiresAt ?? auth.expires ?? 0),
+      cookieJar,
+      sid,
     }
   }
   return null
@@ -45,13 +57,18 @@ export function createPanelSessions({ provider, client, api }) {
     if (inflight.has(key)) return inflight.get(key)
 
     const task = (async () => {
-      if (current.cookieJar) {
+      const meta = current.metadata && typeof current.metadata === "object" ? current.metadata : {}
+      const activeCookieJar = current.cookieJar || meta.cookieJar || ""
+      const activeSid = current.sid || meta.sid || ""
+      const activeWebLogin = current.webLogin || meta.webLogin
+
+      if (activeCookieJar) {
         try {
           const refreshed = await api.refreshSession(
-            { cookieJar: current.cookieJar, sid: current.sid || "" },
+            { cookieJar: activeCookieJar, sid: activeSid },
             signal,
           )
-          const expectedUid = String(current.metadata?.userId ?? current.userId ?? "")
+          const expectedUid = String(meta.userId ?? current.userId ?? "")
           if (expectedUid && refreshed.userId && String(refreshed.userId) !== expectedUid) {
             throw new Error("刷新会话返回的用户 ID 与当前账号不一致")
           }
@@ -62,19 +79,27 @@ export function createPanelSessions({ provider, client, api }) {
             cookieJar: refreshed.cookieJar,
             sid: refreshed.sid,
             ...(refreshed.hardExpiresAt ? { hardExpiresAt: refreshed.hardExpiresAt } : {}),
+            metadata: {
+              ...meta,
+              panelToken: refreshed.accessToken,
+              panelExpiresAt: refreshed.accessExpiresAt,
+              cookieJar: refreshed.cookieJar,
+              sid: refreshed.sid,
+              ...(refreshed.hardExpiresAt ? { hardExpiresAt: refreshed.hardExpiresAt } : {}),
+            },
           })
           return { token: updated.panelToken, userId: String(updated.metadata?.userId ?? refreshed.userId ?? ""), auth: updated }
         } catch (err) {
-          if (!allowPassword || !current.webLogin?.username || !current.webLogin?.password) throw err
+          if (!allowPassword || !activeWebLogin?.username || !activeWebLogin?.password) throw err
         }
       }
 
-      if (allowPassword && current.webLogin?.username && current.webLogin?.password) {
+      if (allowPassword && activeWebLogin?.username && activeWebLogin?.password) {
         const loggedIn = await api.loginWithPassword(
-          { username: current.webLogin.username, password: current.webLogin.password },
+          { username: activeWebLogin.username, password: activeWebLogin.password },
           signal,
         )
-        const expectedUid = String(current.metadata?.userId ?? current.userId ?? "")
+        const expectedUid = String(meta.userId ?? current.userId ?? "")
         if (expectedUid && String(loggedIn.userId) !== expectedUid) {
           throw new Error("重新登录返回的用户 ID 与当前账号不一致")
         }
@@ -85,6 +110,14 @@ export function createPanelSessions({ provider, client, api }) {
           cookieJar: loggedIn.cookieJar,
           sid: loggedIn.sid,
           ...(loggedIn.hardExpiresAt ? { hardExpiresAt: loggedIn.hardExpiresAt } : {}),
+          metadata: {
+            ...meta,
+            panelToken: loggedIn.accessToken,
+            panelExpiresAt: loggedIn.accessExpiresAt,
+            cookieJar: loggedIn.cookieJar,
+            sid: loggedIn.sid,
+            ...(loggedIn.hardExpiresAt ? { hardExpiresAt: loggedIn.hardExpiresAt } : {}),
+          },
         })
         return { token: updated.panelToken, userId: loggedIn.userId, auth: updated }
       }
@@ -138,9 +171,13 @@ export function createPanelSessions({ provider, client, api }) {
 
   async function refreshHook(getAuth) {
     const current = latest(await getAuth())
-    if (current?.systemToken) return undefined
-    if (!current?.cookieJar && !current?.webLogin?.password) return undefined
-    const renewed = await renewSession(current, AbortSignal.timeout(15_000), { allowPassword: Boolean(current?.webLogin?.password) })
+    const cred = panelCredentialOf(current)
+    if (!cred || cred.kind === "system") return undefined
+    const meta = current?.metadata ?? {}
+    const hasCookie = Boolean(current?.cookieJar || meta.cookieJar)
+    const hasPassword = Boolean(current?.webLogin?.password || meta.webLogin?.password)
+    if (!hasCookie && !hasPassword) return undefined
+    const renewed = await renewSession(current, AbortSignal.timeout(15_000), { allowPassword: hasPassword })
     return renewed.auth
   }
 

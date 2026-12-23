@@ -1078,4 +1078,15 @@ test("Agent2API 宿主选项契约：所有 auth.options[].key 均为小写规�
   const winEnabled = usageEnabled.windows.find(w => w.name === "打工状态")
   assert.match(winEnabled.display, /流浪者·夜班 · 体力 36\/50/)
   assert.ok(winEnabled.resetsAt > Date.now() && winEnabled.resetsAt <= Date.now() + 90_000)
+
+  // 3. Simulate Magpie host stripping top-level systemToken (only keeping { type: "api", key, metadata })
+  const magpieStrippedAuth = {
+    type: "api",
+    key: "sk-test",
+    metadata: { userId: "188", systemToken: "sys-tok-188" },
+  }
+  const usageMagpie = await plugin.auth.usage(async () => magpieStrippedAuth)
+  assert.equal(usageMagpie.error, undefined)
+  assert.ok(usageMagpie.windows.some(w => w.name === "每日签到"))
+  assert.ok(usageMagpie.windows.some(w => w.name === "打工状态"))
 })
