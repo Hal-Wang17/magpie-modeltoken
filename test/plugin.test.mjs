@@ -136,18 +136,81 @@ test("打工选班算法：自动挑选体力足够、免面试或已入职且�
   assert.equal(best50.shift.code, "night")
   assert.equal(best50.needsApply, true)
 
-  // With stamina 2: even begging (cost 2 on morning, 3 on night) can only take morning/evening (ceil(2*1.1)=3 > 2 -> morning cost=2)!
+  // With stamina 2: waiting 160s for 1 stamina to run 乞讨·夜班 ($1.955 / 1760s = $4.00/hr)
+  // beats immediately running 乞讨·早班 ($0.85 / 1600s = $1.91/hr) by >2x, so picker intentionally waits (returns null)!
   const best2 = pickBestShiftPlan({
     jobs,
     shiftTypes,
     profile: { stamina: 2, reputation: 100 },
     skills: [],
-    settings: { skill_bonus_bps: 300, tax_bps: 500 },
+    settings: { stamina_max: 50, stamina_regen_seconds: 160, skill_bonus_bps: 300, tax_bps: 500 },
     nowSec,
   })
-  assert.equal(best2.job.id, 14)
-  assert.equal(best2.shift.code, "morning")
-  assert.equal(best2.cost, 2)
+  assert.equal(best2, null)
+
+  // Real-world zdncp dual-resource LP: 乞讨·夜班 (1600s, 3st, $1.955) + 流浪者·夜班 (60s, 14st, $0.85)
+  // At stamina >= 17 (14 + 3): runs 流浪者·夜班 to burn surplus stamina while preserving >=3 stamina for 乞讨·夜班!
+  // At stamina 16 (16 - 14 = 2 < 3): does NOT drop stamina below 3; switches to 乞讨·夜班 instead!
+  // Also NEVER picks 0-pay 流浪者·早班 even when daily tasks are unclaimed!
+  const zdncpJobs = [
+    ...jobs.map(j => (j.id === 14 ? { ...j, hired: true, can_apply: false } : j)),
+    {
+      id: 27,
+      name: "流浪者",
+      pay_type: "hourly",
+      base_pay: 0,
+      shift_minutes: 60,
+      stamina_cost: 10,
+      duration_sec: 60,
+      daily_limit: 0,
+      daily_count: 0,
+      min_reputation: 0,
+      interview_required: false,
+      hired: true,
+      can_apply: false,
+      enabled: true,
+    },
+  ]
+  const unclaimedTasks = [
+    { id: 1, period: "daily", metric: "shifts", target: 1, progress: 0, reward: 250_000, claimed: false, enabled: true },
+    { id: 2, period: "daily", metric: "shifts", target: 3, progress: 0, reward: 1_000_000, claimed: false, enabled: true },
+  ]
+  const lpAt17 = pickBestShiftPlan({
+    jobs: zdncpJobs,
+    shiftTypes,
+    profile: { stamina: 17, reputation: 97 },
+    skills: [],
+    settings: { stamina_max: 50, stamina_regen_seconds: 160, skill_bonus_bps: 300, tax_bps: 1500, full_attendance_bonus: 5_000_000, full_attendance_shifts: 3 },
+    tasks: unclaimedTasks,
+    nowSec,
+  })
+  assert.equal(lpAt17.job.id, 27)
+  assert.equal(lpAt17.shift.code, "night")
+
+  const lpAt16 = pickBestShiftPlan({
+    jobs: zdncpJobs,
+    shiftTypes,
+    profile: { stamina: 16, reputation: 97 },
+    skills: [],
+    settings: { stamina_max: 50, stamina_regen_seconds: 160, skill_bonus_bps: 300, tax_bps: 1500, full_attendance_bonus: 5_000_000, full_attendance_shifts: 3 },
+    tasks: unclaimedTasks,
+    nowSec,
+  })
+  assert.equal(lpAt16.job.id, 14)
+  assert.equal(lpAt16.shift.code, "night")
+
+  const lpAt10 = pickBestShiftPlan({
+    jobs: zdncpJobs,
+    shiftTypes,
+    profile: { stamina: 10, reputation: 97 },
+    skills: [],
+    settings: { stamina_max: 50, stamina_regen_seconds: 160, skill_bonus_bps: 300, tax_bps: 1500, full_attendance_bonus: 5_000_000, full_attendance_shifts: 3 },
+    tasks: unclaimedTasks,
+    nowSec,
+  })
+  // Never picks 0-pay 流浪者·早班 (cost 10, pay $0)! Picks 乞讨·夜班!
+  assert.equal(lpAt10.job.id, 14)
+  assert.equal(lpAt10.shift.code, "night")
 
   // High-pay high-stamina job + begging stamina-refill combination:
   // Suppose a newly hired job id=99 pays 4,000,000 base in 3600s costing 25 stamina (night cost 35 <= 50, net $10.83/hr > begging $4.92/hr):

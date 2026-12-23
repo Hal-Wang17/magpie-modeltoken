@@ -149,9 +149,14 @@ export function estimateMilestoneContributionQuota({
 }
 
 /**
- * 全局最大收益选班器：
- * 综合「单班税后净薪 + 夜班固定补贴 + 技能加成 + 每日全勤奖/日周任务/成就边际奖励」与
- * 「班次时长（含 0 秒立即完成工种）+ 体力恢复速率 + 高产低耗班次零空窗回血组合」挑选赚最多钱的 (岗位, 班次)。
+ * 双资源（时间 + 体力）线性规划影子价格最优选班器：
+ * 1. 先求「时间（86400s/天）+ 体力（86400/regenSec 点/天）」双约束下的全局稳态最优策略：
+ *    - 要么单班循环，要么「高回血主班 A（净增体力 > 0）+ 短时高产副班 B（消耗富余体力）」两班最优配比；
+ * 2. 保护体力安全线（保留 >= A.cost），绝不在副班把体力打穿后掉进低薪早班陷阱（如「乞讨·早班」）；
+ * 3. 绝不因里程碑分摊去选 0 底薪且无补贴的亏本班次（如「流浪者·早班」）；
+ * 4. 若当前体力略低于最优主班 A 所需体力，精确比较「短等几分钟回血后开 A」与「立刻开低薪班」的综合时薪，
+ *    当等待回血更赚时主动短等（例如体力 2 等 160 秒开乞讨·夜班，时薪 $4.00/h 远超直接开乞讨·早班 $1.91/h）；
+ * 5. 同时兼容 0 秒立即完成工种（按影子价格扣除体力成本后正收益即优先连刷）。
  */
 export function pickBestShiftPlan({
   jobs = [],
@@ -163,6 +168,7 @@ export function pickBestShiftPlan({
   achievements = [],
   nowSec = Math.floor(Date.now() / 1000),
   allowAutoApply = true,
+  assumedOverheadSec = 3,
 }) {
   const stamina = Math.max(0, Number(profile?.stamina ?? 0))
   const staminaMax = Math.max(stamina, Number(settings?.stamina_max ?? 50))
@@ -192,39 +198,15 @@ export function pickBestShiftPlan({
 
   if (!eligibleJobs.length) return null
 
-  let minSurplusStartCost = Number.POSITIVE_INFINITY
+  const overheadSec = Math.max(0, Number(assumedOverheadSec ?? 3))
+  const allOptions = []
   for (const job of eligibleJobs) {
     const rawDuration = Math.max(0, Number(job.duration_sec || 0))
+    const dur = Math.max(1, rawDuration + (rawDuration > 0 ? overheadSec : 0))
+    const regenDuring = regenSec > 0 ? dur / regenSec : 0
     for (const shift of shiftsToTry) {
       const cost = effectiveStaminaCost(job, shift)
-      const regenDuringShift = regenSec > 0 ? rawDuration / regenSec : (cost === 0 ? 0 : -1)
-      if (cost <= regenDuringShift && cost < minSurplusStartCost) {
-        minSurplusStartCost = cost
-      }
-    }
-  }
-
-  let best = null
-  for (const job of eligibleJobs) {
-    const rawDuration = Math.max(0, Number(job.duration_sec || 0))
-    const calcDurationSec = Math.max(1, rawDuration)
-    const dailyLimit = Number(job.daily_limit || 0)
-    const nextDailyCount = Number(job.daily_count || 0) + 1
-    const stillAvailableAfter = !(dailyLimit > 0 && nextDailyCount >= dailyLimit) && !(Number(job.cooldown_sec || 0) > 0)
-
-    let minNextCost = Number.POSITIVE_INFINITY
-    for (const nextJob of eligibleJobs) {
-      if (nextJob.id === job.id && !stillAvailableAfter) continue
-      for (const nextShift of shiftsToTry) {
-        const c = effectiveStaminaCost(nextJob, nextShift)
-        if (c < minNextCost) minNextCost = c
-      }
-    }
-
-    for (const shift of shiftsToTry) {
-      const cost = effectiveStaminaCost(job, shift)
-      if (stamina < cost) continue
-
+      if (cost > staminaMax) continue
       const netPay = estimateShiftNetQuota(job, shift, skillMap, settings?.skill_bonus_bps, settings?.tax_bps)
       const milestoneQuota = estimateMilestoneContributionQuota({
         netPayQuota: netPay,
@@ -234,53 +216,136 @@ export function pickBestShiftPlan({
         settings,
         jobs,
       })
-      const totalExpectedQuota = netPay + milestoneQuota
+      const netStaminaDelta = regenDuring - cost
+      const cycleSec = regenSec > 0 ? Math.max(dur, cost * regenSec) : dur
+      const steadyHourlyQuota = (netPay / cycleSec) * 3600
+      const score = ((netPay + milestoneQuota) / cycleSec) * 3600
+      allOptions.push({
+        job,
+        shift,
+        cost,
+        netPay,
+        milestoneQuota,
+        rawDuration,
+        dur,
+        netStaminaDelta,
+        effectiveCycleSec: cycleSec,
+        steadyHourlyQuota,
+        score,
+        needsApply: !job.hired,
+      })
+    }
+  }
+  if (!allOptions.length) return null
 
-      const regenDuringShift = regenSec > 0 ? rawDuration / regenSec : 0
-      const staminaAfter = regenSec > 0 ? Math.min(staminaMax, stamina - cost + regenDuringShift) : stamina - cost
+  // 1. Solve exact 2-resource steady-state LP (Time + Stamina) over all positive-pay options
+  let bestRate = -1
+  let bestPolicy = null
+  for (const a of allOptions) {
+    if (!(a.netPay > 0)) continue
+    const rate = a.netPay / a.effectiveCycleSec
+    if (
+      rate > bestRate + 1e-6 ||
+      (Math.abs(rate - bestRate) <= 1e-6 && bestPolicy?.type === "single" && a.cost < bestPolicy.a.cost)
+    ) {
+      bestRate = rate
+      bestPolicy = { type: "single", a }
+    }
+  }
 
-      let effectiveCycleSec = calcDurationSec
-      if (regenSec > 0) {
-        if (Number.isFinite(minSurplusStartCost)) {
-          const deficitToSurplus = Math.max(0, minSurplusStartCost - staminaAfter)
-          effectiveCycleSec = Math.max(1, rawDuration + deficitToSurplus * regenSec)
-        } else {
-          const deficitToNext = Number.isFinite(minNextCost) ? Math.max(0, minNextCost - staminaAfter) : 0
-          effectiveCycleSec = Math.max(calcDurationSec + deficitToNext * regenSec, cost * regenSec)
-        }
-      }
-
-      const score = (totalExpectedQuota / effectiveCycleSec) * 3600
-      const steadyHourlyQuota = (netPay / effectiveCycleSec) * 3600
-
-      const better =
-        !best ||
-        score > best.score + 1e-6 ||
-        (Math.abs(score - best.score) <= 1e-6 && steadyHourlyQuota > best.steadyHourlyQuota + 1e-6) ||
-        (Math.abs(score - best.score) <= 1e-6 &&
-          Math.abs(steadyHourlyQuota - best.steadyHourlyQuota) <= 1e-6 &&
-          rawDuration < Math.max(0, Number(best.job.duration_sec || 0))) ||
-        (Math.abs(score - best.score) <= 1e-6 &&
-          Math.abs(steadyHourlyQuota - best.steadyHourlyQuota) <= 1e-6 &&
-          rawDuration === Math.max(0, Number(best.job.duration_sec || 0)) &&
-          cost < best.cost)
-
-      if (better) {
-        best = {
-          job,
-          shift,
-          cost,
-          netPay,
-          milestoneQuota,
-          effectiveCycleSec,
-          steadyHourlyQuota,
-          score,
-          needsApply: !job.hired,
+  if (regenSec > 0) {
+    const surplusOpts = allOptions.filter(o => o.netStaminaDelta > 1e-6 && o.netPay > 0)
+    const burnerOpts = allOptions.filter(o => o.netStaminaDelta < -1e-6 && o.netPay > 0)
+    for (const a of surplusOpts) {
+      for (const b of burnerOpts) {
+        if (b.cost > staminaMax) continue
+        const denom = a.netStaminaDelta - b.netStaminaDelta
+        const wA = -b.netStaminaDelta / denom
+        const wB = a.netStaminaDelta / denom
+        const avgPay = wA * a.netPay + wB * b.netPay
+        const avgDur = wA * a.dur + wB * b.dur
+        const rate = avgPay / avgDur
+        if (rate > bestRate + 1e-6) {
+          bestRate = rate
+          bestPolicy = { type: "pair", surplus: a, burner: b }
         }
       }
     }
   }
-  return best
+
+  // Compute shadow prices (λ_T in quota/sec, λ_S in quota/stamina) for evaluating 0-sec instant shifts
+  let lamT = Math.max(0, bestRate)
+  let lamS = 0
+  if (bestPolicy?.type === "pair") {
+    const { surplus: a, burner: b } = bestPolicy
+    const det = a.dur * b.cost - b.dur * a.cost
+    if (Math.abs(det) > 1e-6) {
+      lamT = (a.netPay * b.cost - b.netPay * a.cost) / det
+      lamS = (a.dur * b.netPay - b.dur * a.netPay) / det
+    }
+  }
+
+  const paidAffordable = allOptions.filter(o => stamina >= o.cost && o.netPay > 0)
+  if (!paidAffordable.length) {
+    // If a paid shift exists in bestPolicy, wait for stamina rather than burning stamina on a 0-pay shift!
+    if (bestPolicy) return null
+    const unpaid = allOptions
+      .filter(o => stamina >= o.cost && o.milestoneQuota > 0)
+      .sort((x, y) => y.score - x.score || x.rawDuration - y.rawDuration)
+    return unpaid[0] ?? null
+  }
+
+  // Always prioritize 0-sec instant paid shifts whose netPay beats their stamina shadow cost
+  let bestInstant = null
+  for (const c of paidAffordable) {
+    if (c.rawDuration === 0) {
+      const reduced = c.netPay - lamS * c.cost
+      if (reduced > 0 && (!bestInstant || reduced > bestInstant.reduced)) {
+        bestInstant = { opt: c, reduced }
+      }
+    }
+  }
+  if (bestInstant) return bestInstant.opt
+
+  if (bestPolicy?.type === "pair") {
+    const { surplus: a, burner: b } = bestPolicy
+    // Reserve protection: keep stamina >= a.cost after running burner b so we NEVER drop into a low-pay morning shift!
+    // Also burn if running surplus a would overflow stamina_max and waste regenerated stamina.
+    const canBurnSafely = stamina >= b.cost + a.cost
+    const wouldOverflow = stamina + a.netStaminaDelta > staminaMax + 0.5
+    if (stamina >= b.cost && (canBurnSafely || wouldOverflow)) {
+      return b
+    }
+    if (stamina >= a.cost) {
+      return a
+    }
+    // stamina < a.cost: compare waiting for a.cost vs running best currently affordable paid shift
+    if (regenSec > 0) {
+      const waitSec = (a.cost - stamina) * regenSec
+      const waitAndARate = a.netPay / (waitSec + a.dur)
+      const bestNow = [...paidAffordable].sort((x, y) => (y.netPay / y.dur) - (x.netPay / x.dur))[0]
+      if (!bestNow || waitAndARate > (bestNow.netPay / bestNow.dur) * 1.02) {
+        return null // Short wait to recharge for surplus A beats running a low-pay fallback
+      }
+      return bestNow
+    }
+  }
+
+  if (bestPolicy?.type === "single") {
+    const target = bestPolicy.a
+    if (stamina >= target.cost) return target
+    if (regenSec > 0) {
+      const waitSec = (target.cost - stamina) * regenSec
+      const waitAndTargetRate = target.netPay / (waitSec + target.dur)
+      const bestNow = [...paidAffordable].sort((x, y) => (y.netPay / y.dur) - (x.netPay / x.dur))[0]
+      if (!bestNow || waitAndTargetRate > (bestNow.netPay / bestNow.dur) * 1.02) {
+        return null
+      }
+      return bestNow
+    }
+  }
+
+  return [...paidAffordable].sort((x, y) => y.steadyHourlyQuota - x.steadyHourlyQuota || x.cost - y.cost)[0]
 }
 
 /**
@@ -896,12 +961,33 @@ export async function runWorkAutomation({
           allowAutoApply: true,
         })
         if (!plan) {
-          const applicable = jobs.filter(j => j?.enabled !== false && (j.hired || (j.can_apply && !j.interview_required)))
-          const minCost = applicable.length ? Math.min(...applicable.map(j => Math.max(1, Number(j.stamina_cost || 0)))) : 0
+          // If stamina is currently below the optimal shift's required stamina, wake up as soon as stamina recovers!
           const curStamina = Number(overview?.profile?.stamina ?? 0)
           const regenSec = Number(overview?.settings?.stamina_regen_seconds ?? 0)
-          if (minCost > curStamina && regenSec > 0) {
-            summary.nextWakeMs = Date.now() + (minCost - curStamina) * regenSec * 1000 + 3_000
+          const staminaMax = Number(overview?.settings?.stamina_max ?? 50)
+          if (regenSec > 0 && curStamina < staminaMax) {
+            const fullStaminaPlan = pickBestShiftPlan({
+              jobs,
+              shiftTypes: overview?.shift_types ?? [],
+              profile: { ...(overview?.profile ?? {}), stamina: staminaMax },
+              skills: overview?.skills ?? [],
+              settings: overview?.settings ?? {},
+              tasks: overview?.tasks ?? [],
+              achievements: overview?.achievements ?? [],
+              nowSec,
+              allowAutoApply: true,
+            })
+            const targetCost = fullStaminaPlan?.cost ?? 0
+            if (targetCost > curStamina) {
+              summary.nextWakeMs = Date.now() + (targetCost - curStamina) * regenSec * 1000 + 3_000
+            }
+          }
+          if (!summary.nextWakeMs) {
+            const applicable = jobs.filter(j => j?.enabled !== false && (j.hired || (j.can_apply && !j.interview_required)))
+            const minCost = applicable.length ? Math.min(...applicable.map(j => Math.max(1, Number(j.stamina_cost || 0)))) : 0
+            if (minCost > curStamina && regenSec > 0) {
+              summary.nextWakeMs = Date.now() + (minCost - curStamina) * regenSec * 1000 + 3_000
+            }
           }
           const nextCooldownSec = jobs
             .filter(j => j?.enabled !== false && (j.hired || j.can_apply !== false))

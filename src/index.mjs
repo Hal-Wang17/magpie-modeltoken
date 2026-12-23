@@ -143,7 +143,8 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
           ),
         )
       } catch {
-        // Host unloaded plugin or transient network error; next usage/checkin poll will re-arm
+        // Transient network error or host busy: retry in 60s instead of stalling until next usage poll!
+        scheduleShiftWakeTimer(scope, getAuth, fallbackAuth, Date.now() + 60_000)
       }
     }, delayMs)
     timer.unref?.()
