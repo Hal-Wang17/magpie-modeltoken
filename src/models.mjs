@@ -100,6 +100,52 @@ function inferModalitiesFromTags(pricing) {
   return { input, output: ["text"] }
 }
 
+export function inferModelProtocol(id, endpointTypes = [], model = {}, meta = {}) {
+  const lower = String(id ?? "").trim().toLowerCase().replace(/^models\//, "")
+  const bare = lower.split("/").at(-1)
+  const declared = (Array.isArray(endpointTypes) ? endpointTypes : []).map(s => String(s).toLowerCase())
+  const hasOpenAI = declared.includes("openai")
+  const hasResponses = declared.includes("openai-response") || declared.includes("openai_responses") || declared.includes("responses")
+
+  // Respect explicit upstream endpoint declarations when given.
+  if (declared.length > 0) {
+    if (declared.includes("anthropic") && !hasOpenAI) return "@ai-sdk/anthropic"
+    if (declared.includes("gemini") && !hasOpenAI) return "@ai-sdk/google"
+    if (hasOpenAI || declared.includes("openai-compatible") || declared.includes("openai_compatible")) {
+      // New API `openai` endpoint type means Chat Completions unless `openai-response` is declared.
+      return hasResponses && !declared.includes("anthropic") && /^gpt|^chatgpt|^o[134]|^codex/.test(bare)
+        ? "@ai-sdk/openai"
+        : "@ai-sdk/openai-compatible"
+    }
+  }
+
+  // No explicit restriction: route each model family to its native protocol.
+  if (bare.startsWith("claude") || lower.startsWith("anthropic/")) return "@ai-sdk/anthropic"
+  if (bare.startsWith("gemini") || lower.startsWith("google/")) return "@ai-sdk/google"
+  if (/^(?:gpt|chatgpt|codex)(?:[-_.0-9]|$)/.test(bare) || /^o[134](?:[-_.]|$)/.test(bare) || lower.startsWith("openai/")) {
+    return "@ai-sdk/openai"
+  }
+  const declaredNpm = model?.provider?.npm ?? meta?.provider?.npm
+  if (declaredNpm === "@ai-sdk/anthropic" || declaredNpm === "@ai-sdk/google" || declaredNpm === "@ai-sdk/openai") return declaredNpm
+  // deepseek / glm / kimi / minimax / grok / agnes / hy4 etc. use OpenAI-compatible chat.
+  return "@ai-sdk/openai-compatible"
+}
+
+export function protocolBaseUrl(npm, apiUrl = "https://www.zdncp.com/v1") {
+  const raw = String(apiUrl ?? "https://www.zdncp.com/v1").replace(/\/+$/, "")
+  const root = raw.replace(/\/v1(?:beta)?$/i, "")
+  if (npm === "@ai-sdk/google" || npm === "@ai-sdk/google-vertex") return `${root}/v1beta`
+  // Anthropic Messages, OpenAI Responses and Chat Completions all mount under /v1.
+  return `${root}/v1`
+}
+
+export function wireModelId(npm, id) {
+  const value = String(id ?? "").trim()
+  if (npm === "@ai-sdk/google") return value.replace(/^(?:models|google)\//i, "")
+  if (npm === "@ai-sdk/anthropic") return value.replace(/^anthropic\//i, "")
+  return value
+}
+
 export function capabilityFlags(entry) {
   const modalities = entry?.modalities && typeof entry.modalities === "object" ? entry.modalities : {}
   const input = modalityFlags(modalities.input) ?? { text: true, image: false, audio: false, video: false, pdf: false }
@@ -133,11 +179,12 @@ export function enrichModel(model, pricing = {}, catalog = new Map(), apiUrl = "
 
   const endpointTypes = Array.isArray(pricing?.supported_endpoint_types) && pricing.supported_endpoint_types.length
     ? pricing.supported_endpoint_types
-    : Array.isArray(model?.supported_endpoint_types) ? model.supported_endpoint_types : ["openai"]
-  const npm = endpointTypes.length > 0 && !endpointTypes.includes("openai") && endpointTypes.includes("anthropic")
-    ? "@ai-sdk/anthropic"
-    : "@ai-sdk/openai-compatible"
-  const targetUrl = npm === "@ai-sdk/anthropic" ? apiUrl.replace(/\/v1\/?$/i, "") : apiUrl
+    : Array.isArray(model?.supported_endpoint_types) && model.supported_endpoint_types.length
+      ? model.supported_endpoint_types
+      : []
+  const npm = inferModelProtocol(id, endpointTypes, model, meta)
+  const targetUrl = protocolBaseUrl(npm, apiUrl)
+  const wireId = wireModelId(npm, id)
 
   // Cost per 1M tokens in USD: in New API quota_type=0, 1M input tokens at model_ratio=1 costs $2.00 ($2 * model_ratio)
   let cost = meta.cost
@@ -169,7 +216,8 @@ export function enrichModel(model, pricing = {}, catalog = new Map(), apiUrl = "
   return {
     id,
     name: enriched.name,
-    api: { id, url: targetUrl, npm },
+    api: { id: wireId, url: targetUrl, npm },
+    provider: { npm, api: targetUrl },
     ...(enriched.description ? { description: enriched.description } : {}),
     limit: enriched.limit,
     capabilities: capabilityFlags(enriched),

@@ -10,7 +10,7 @@ import {
   quotaToUsd,
   siteClient,
 } from "./client.mjs"
-import { buildModelCatalog, enrichModel, MODELS_DEV_BASE_URL, PRICING_FALLBACK } from "./models.mjs"
+import { buildModelCatalog, enrichModel, MODELS_DEV_BASE_URL, PRICING_FALLBACK, protocolBaseUrl } from "./models.mjs"
 import { createPanelSessions, panelCredentialOf } from "./session.mjs"
 import {
   buildWorkUsageWindows,
@@ -366,40 +366,88 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
   async function loader(getAuth) {
     const initial = await getAuth()
     if (!apiKeyOf(initial)) return {}
+    const apiRoot = baseUrl.replace(/\/v1(?:beta)?\/?$/i, "")
     return {
       apiKey: apiKeyOf(initial),
-      baseURL: baseUrl,
+      // Do not return baseURL: each model's api.url (https://host/v1 or /v1beta)
+      // composes the exact native path in both Magpie and Agent2API hosts.
       async fetch(target, init = {}) {
         const request = target instanceof Request ? target : undefined
-        const url = new URL(request?.url ?? String(target), `${baseUrl}/`)
+        const url = new URL(request?.url ?? String(target), `${apiRoot}/`)
         const headers = new Headers(init.headers ?? request?.headers)
         for (const h of ["authorization", "x-api-key", "x-goog-api-key", "cookie", "new-api-user"]) {
           headers.delete(h)
         }
+        const method = (init.method ?? request?.method ?? (init.body !== undefined ? "POST" : "GET")).toUpperCase()
         if (url.origin !== new URL(baseUrl).origin) {
-          return fetch(request ?? url, { ...init, headers, redirect: "manual" })
+          headers.delete("content-length")
+          return fetch(url.href, {
+            ...init,
+            method,
+            body: method === "GET" || method === "HEAD" ? undefined : (init.body ?? (request?.body ? await request.clone().text() : undefined)),
+            headers,
+            signal: init.signal ?? request?.signal,
+            redirect: "manual",
+          })
         }
 
         const current = sessions.latest(await getAuth())
-        const bodyRaw = init.body ?? (request?.body ? await request.clone().text() : undefined)
+        const bodyRaw = method === "GET" || method === "HEAD"
+          ? undefined
+          : (init.body ?? (request?.body ? await request.clone().text() : undefined))
         let modelId = ""
-        if (typeof bodyRaw === "string" || bodyRaw instanceof Uint8Array || bodyRaw instanceof ArrayBuffer) {
-          if (!headers.get("content-type")?.includes("multipart")) {
+        // Gemini native paths carry the model in the URL: /models/<id>:streamGenerateContent
+        const geminiPathMatch = url.pathname.match(/\/models\/([^/:]+):[a-zA-Z]+$/)
+        if (geminiPathMatch) modelId = decodeURIComponent(geminiPathMatch[1])
+        if (!modelId && typeof bodyRaw === "string" || (bodyRaw instanceof Uint8Array || bodyRaw instanceof ArrayBuffer)) {
+          if (bodyRaw && !headers.get("content-type")?.includes("multipart")) {
             try {
               const text = typeof bodyRaw === "string" ? bodyRaw : new TextDecoder().decode(bodyRaw)
-              modelId = String(JSON.parse(text)?.model ?? "")
+              modelId = String(JSON.parse(text)?.model ?? modelId)
             } catch {}
           }
         }
         const routing = routes.get(scopeOf(current)) ?? current?.metadata
-        const group = modelId ? routing?.modelGroups?.[modelId] : undefined
+        const bareModelId = modelId.replace(/^(?:models|google|anthropic)\//i, "")
+        const group = modelId
+          ? (routing?.modelGroups?.[modelId] ?? routing?.modelGroups?.[bareModelId])
+          : undefined
         const selectedKey = (group && routing?.groupKeys?.[group]) || apiKeyOf(current)
         if (!selectedKey) {
           throw new Error("尚未配置有效的模型 API Key，请重新登录模型token小店或刷新模型列表")
         }
-        headers.set("authorization", `Bearer ${selectedKey}`)
-        return fetch(request ?? url, {
+
+        // Path safety nets for native protocols regardless of host URL composition.
+        if (/^\/models\/.+:/.test(url.pathname) || /^\/v1\/models\/.+:/.test(url.pathname)) {
+          const suffix = url.pathname.replace(/^\/(?:v1\/)?models\//, "")
+          url.pathname = `/v1beta/models/${suffix}`
+        } else if (url.pathname === "/messages" || url.pathname === "/messages/") {
+          url.pathname = "/v1/messages"
+        } else if (url.pathname === "/responses") {
+          url.pathname = "/v1/responses"
+        } else if (url.pathname === "/chat/completions") {
+          url.pathname = "/v1/chat/completions"
+        }
+
+        const isGemini = url.pathname.startsWith("/v1beta/models/") || /:streamGenerateContent$|:generateContent$|:countTokens$/.test(url.pathname)
+        const isAnthropic = /\/v1\/messages\/?$/.test(url.pathname)
+        if (isGemini) {
+          headers.set("x-goog-api-key", selectedKey)
+          headers.set("authorization", `Bearer ${selectedKey}`)
+          if (url.searchParams.get("alt") === "sse") headers.set("accept", "text/event-stream")
+        } else if (isAnthropic) {
+          headers.set("x-api-key", selectedKey)
+          headers.set("authorization", `Bearer ${selectedKey}`)
+          if (!headers.get("anthropic-version")) headers.set("anthropic-version", "2023-06-01")
+          const ua = headers.get("user-agent") ?? ""
+          if (!ua.startsWith("claude-cli/")) headers.set("user-agent", "claude-cli/2.1.357 (external, cli)")
+        } else {
+          headers.set("authorization", `Bearer ${selectedKey}`)
+        }
+        headers.delete("content-length")
+        return fetch(url.href, {
           ...init,
+          method,
           body: bodyRaw,
           headers,
           signal: init.signal ?? request?.signal,
@@ -680,7 +728,7 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
         ...config.provider[PROVIDER],
         name: DISPLAY_NAME,
         npm: "@ai-sdk/openai-compatible",
-        api: baseUrl,
+        api: protocolBaseUrl("@ai-sdk/openai-compatible", baseUrl),
         models: declaredModels(),
       }
     },
@@ -911,3 +959,4 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
 }
 
 export default ModeltokenPlugin
+export const _internal = { protocolBaseUrl }
