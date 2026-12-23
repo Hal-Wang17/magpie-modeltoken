@@ -41,11 +41,33 @@ export function createPanelSessions({ provider, client, api }) {
 
   const latest = auth => {
     const k = scopeKey(auth)
-    return cachedAuth.get(k) ? { ...auth, ...cachedAuth.get(k) } : auth
+    const cached = cachedAuth.get(k)
+    if (!cached) return auth
+    const mergedMeta = (auth?.metadata || cached.metadata)
+      ? { ...(cached.metadata ?? {}), ...(auth?.metadata ?? {}) }
+      : undefined
+    return {
+      ...cached,
+      ...auth,
+      ...(mergedMeta ? { metadata: mergedMeta } : {}),
+    }
+  }
+
+  function forget(keyOrAuth) {
+    const k = typeof keyOrAuth === "string" ? keyOrAuth : scopeKey(keyOrAuth)
+    cachedAuth.delete(k)
   }
 
   async function persist(auth, patch) {
-    const merged = { ...latest(auth), ...patch }
+    const base = latest(auth)
+    const mergedMeta = (base?.metadata || patch?.metadata)
+      ? { ...(base?.metadata ?? {}), ...(patch?.metadata ?? {}) }
+      : undefined
+    const merged = {
+      ...base,
+      ...patch,
+      ...(mergedMeta ? { metadata: mergedMeta } : {}),
+    }
     cachedAuth.set(scopeKey(merged), merged)
     await client?.auth?.set?.({ path: { id: provider }, body: merged }).catch(() => {})
     return merged
@@ -181,5 +203,5 @@ export function createPanelSessions({ provider, client, api }) {
     return renewed.auth
   }
 
-  return { latest, persist, withPanel, refreshHook }
+  return { latest, forget, persist, withPanel, refreshHook }
 }

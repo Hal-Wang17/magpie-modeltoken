@@ -237,6 +237,28 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
         signal,
       )
       const displayUser = String(user.username || user.display_name || `uid-${uid}`)
+      const nextMeta = {
+        userId: uid,
+        username: displayUser,
+        userGroup: String(user.group || ""),
+        primaryGroup: resolved.primaryGroup,
+        groups: resolved.groups,
+        groupKeys: resolved.groupKeys,
+        // Also mirror panel credentials inside metadata so Magpie (which strips
+        // unknown top-level fields on `type: "api"` auth records without `refresh`)
+        // preserves systemToken/panelToken/cookieJar/webLogin cleanly!
+        ...(systemToken ? { systemToken } : {}),
+        ...(panelToken ? { panelToken } : {}),
+        ...(panelExpiresAt > 0 ? { panelExpiresAt } : {}),
+        ...(cookieJar ? { cookieJar } : {}),
+        ...(sid ? { sid } : {}),
+        ...(hardExpiresAt > 0 ? { hardExpiresAt } : {}),
+        ...(webLogin ? { webLogin } : {}),
+      }
+      // Clear any stale pre-relogin routing/session cache for this user so a subsequent
+      // models() call cannot overwrite the fresh credentials with stale metadata.
+      routes.delete(scopeOf({ metadata: { userId: uid } }))
+      sessions.forget(uid)
       return {
         type: "success",
         access: resolved.primaryKey,
@@ -250,24 +272,7 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
         ...(hardExpiresAt > 0 ? { hardExpiresAt } : {}),
         ...(webLogin ? { webLogin } : {}),
         accountId: displayUser,
-        metadata: {
-          userId: uid,
-          username: displayUser,
-          userGroup: String(user.group || ""),
-          primaryGroup: resolved.primaryGroup,
-          groups: resolved.groups,
-          groupKeys: resolved.groupKeys,
-          // Also mirror panel credentials inside metadata so Magpie (which strips
-          // unknown top-level fields on `type: "api"` auth records without `refresh`)
-          // preserves systemToken/panelToken/cookieJar/webLogin cleanly!
-          ...(systemToken ? { systemToken } : {}),
-          ...(panelToken ? { panelToken } : {}),
-          ...(panelExpiresAt > 0 ? { panelExpiresAt } : {}),
-          ...(cookieJar ? { cookieJar } : {}),
-          ...(sid ? { sid } : {}),
-          ...(hardExpiresAt > 0 ? { hardExpiresAt } : {}),
-          ...(webLogin ? { webLogin } : {}),
-        },
+        metadata: nextMeta,
       }
     })
     signingIn.set(uid, work)
@@ -278,16 +283,37 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
     }
   }
 
+  function routingOnlyMeta(meta) {
+    if (!meta || typeof meta !== "object") return {}
+    const {
+      systemToken: _st,
+      panelToken: _pt,
+      panelExpiresAt: _pe,
+      cookieJar: _cj,
+      sid: _sid,
+      hardExpiresAt: _he,
+      webLogin: _wl,
+      ...rest
+    } = meta
+    return rest
+  }
+
   async function saveRouting(auth, metadata) {
-    routes.set(scopeOf(auth), metadata)
+    const routing = routingOnlyMeta(metadata)
+    routes.set(scopeOf(auth), routing)
     if (panelCredentialOf(auth)) {
-      await sessions.persist(auth, { metadata })
+      await sessions.persist(auth, {
+        metadata: {
+          ...(auth?.metadata ?? {}),
+          ...routing,
+        },
+      })
     }
     if (!catalogFile) return
     const pending = catalogWrite.catch(() => {}).then(async () => {
       let prior = {}
       try { prior = JSON.parse(await readFile(catalogFile, "utf8")) } catch {}
-      prior[scopeOf(auth)] = metadata
+      prior[scopeOf(auth)] = routing
       await mkdir(input.directory, { recursive: true })
       const tmp = `${catalogFile}.${process.pid}.tmp`
       await writeFile(tmp, JSON.stringify(prior) + "\n", { mode: 0o600 })
@@ -324,7 +350,10 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
       return out
     }
 
-    let saved = routes.get(scopeOf(auth)) ?? auth.metadata
+    const cachedRoute = routes.get(scopeOf(auth))
+    let saved = (cachedRoute || auth.metadata)
+      ? { ...(cachedRoute ?? {}), ...(auth.metadata ?? {}) }
+      : undefined
     if (panelCredentialOf(auth) && (refreshCatalog || !saved?.groupKeys || !Object.keys(saved.groupKeys).length)) {
       try {
         const refreshed = await sessions.withPanel(

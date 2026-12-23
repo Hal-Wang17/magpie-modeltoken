@@ -1,6 +1,6 @@
 {
   "name": "magpie-modeltoken",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "模型token小店（zdncp.com）的 Magpie / Agent2API 供应商插件：多分组模型路由、系统令牌/密码/浏览器登录、每日自动签到与全自动打工领薪提现。",
   "type": "module",
   "main": "./src/index.mjs",

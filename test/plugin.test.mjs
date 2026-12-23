@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { generateKeyPairSync } from "node:crypto"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -1089,4 +1089,134 @@ test("Agent2API 宿主选项契约：所有 auth.options[].key 均为小写规�
   assert.equal(usageMagpie.error, undefined)
   assert.ok(usageMagpie.windows.some(w => w.name === "每日签到"))
   assert.ok(usageMagpie.windows.some(w => w.name === "打工状态"))
+})
+
+test("magpie relogin preserves metadata.systemToken across stale routes and saveRouting persist", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "mt-relogin-"))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1")
+    res.setHeader("content-type", "application/json")
+    if (url.pathname === "/api/pricing") {
+      return res.end(JSON.stringify({
+        success: true,
+        data: [{ model_name: "minimax-m4", quota_type: 0, model_ratio: 1, completion_ratio: 1, supported_endpoint_types: ["openai"] }],
+      }))
+    }
+    if (url.pathname === "/v1/models") {
+      return res.end(JSON.stringify({ data: [{ id: "minimax-m4" }] }))
+    }
+    if (req.headers.authorization !== "Bearer sys-tok-188") {
+      res.statusCode = 401
+      return res.end(JSON.stringify({ success: false, message: "Unauthorized" }))
+    }
+    if (url.pathname === "/api/user/self") {
+      return res.end(JSON.stringify({
+        success: true,
+        data: { id: 188, username: "ecosphere4837", group: "赞赏用户", quota: 5_000_000, used_quota: 0, qq_verified_at: 1797000000 },
+      }))
+    }
+    if (url.pathname === "/api/user/self/groups") {
+      return res.end(JSON.stringify({ success: true, data: { "赞赏用户": { desc: "VIP", ratio: 1 } } }))
+    }
+    if (url.pathname === "/api/token/") {
+      return res.end(JSON.stringify({
+        success: true,
+        data: { items: [{ id: 1, name: "default", status: 1, group: "赞赏用户", key: "full-key-vip", unlimited_quota: true, remain_quota: 0 }] },
+      }))
+    }
+    if (url.pathname === "/api/token/1/key" && req.method === "POST") {
+      return res.end(JSON.stringify({ success: true, data: { key: "sk-full-key-vip" } }))
+    }
+    if (url.pathname === "/api/user/checkin") {
+      return res.end(JSON.stringify({ success: true, data: { stats: { checked_in_today: true, total_checkins: 1 } } }))
+    }
+    if (url.pathname === "/api/work/overview") {
+      return res.end(JSON.stringify({
+        success: true,
+        data: {
+          profile: { stamina: 50, stamina_max: 50, level: 1, reputation: 0 },
+          settings: { enabled: true, stamina_max: 50, stamina_regen_seconds: 160, skill_bonus_bps: 300, tax_bps: 500 },
+          active_shift: null,
+          jobs: [],
+          shift_types: [],
+          skills: [],
+        },
+      }))
+    }
+    if (url.pathname === "/api/work/tasks") {
+      return res.end(JSON.stringify({ success: true, data: { items: [] } }))
+    }
+    if (url.pathname === "/api/bank/overview") {
+      return res.end(JSON.stringify({ success: true, data: { accounts: [], assets: { checking: 0, net: 0 } } }))
+    }
+    res.statusCode = 404
+    res.end(JSON.stringify({ success: false, message: url.pathname }))
+  })
+  await new Promise(r => server.listen(0, "127.0.0.1", r))
+  t.after(() => { server.closeAllConnections(); server.close() })
+  const origin = `http://127.0.0.1:${server.address().port}`
+
+  const persisted = []
+  const client = {
+    auth: {
+      set: async ({ body }) => {
+        // Simulate Magpie saving api-type auth: keeps only { type: "api", key, metadata }
+        persisted.push({
+          type: "api",
+          key: body.key,
+          metadata: body.metadata,
+        })
+      },
+    },
+  }
+  const plugin = await ModeltokenPlugin(
+    { client, directory },
+    { panelBaseUrl: origin, baseUrl: `${origin}/v1`, skipModelsDev: true, enableBackgroundTimer: false },
+  )
+
+  // Step 1: Pre-relogin models() runs with an old Magpie auth lacking systemToken, populating in-memory routes
+  const staleAuth = {
+    type: "api",
+    key: "sk-full-key-vip",
+    metadata: {
+      userId: "188",
+      username: "ecosphere4837",
+      primaryGroup: "赞赏用户",
+      groups: ["赞赏用户"],
+      groupKeys: { "赞赏用户": "sk-full-key-vip" },
+    },
+  }
+  await plugin.provider.models({}, { auth: staleAuth })
+
+  // Step 2: User re-logs in with systemToken; Magpie strips top-level fields and saves only { type: "api", key, metadata }
+  const systemMethod = plugin.auth.methods[0]
+  const rawLogin = await systemMethod.authorize({ systemToken: "sys-tok-188", userId: "188" })
+  assert.equal(rawLogin.type, "success")
+  assert.equal(rawLogin.metadata.systemToken, "sys-tok-188")
+  const magpieSavedAfterLogin = {
+    type: "api",
+    key: rawLogin.key,
+    metadata: rawLogin.metadata,
+  }
+
+  // Step 3: Magpie immediately calls models() after relogin -> saveRouting() calls client.auth.set()
+  await plugin.provider.models({}, { auth: magpieSavedAfterLogin })
+  assert.ok(persisted.length >= 1, "saveRouting should persist updated modelGroups")
+  const latestSaved = persisted[persisted.length - 1]
+  assert.equal(latestSaved.metadata?.systemToken, "sys-tok-188", "saveRouting must NOT wipe metadata.systemToken")
+  assert.ok(latestSaved.metadata?.modelGroups?.["minimax-m4"], "modelGroups should still be saved")
+
+  // Verify modeltoken-groups.json does not persist secret systemToken outside plugin-auth.json
+  const groupsDisk = JSON.parse(await readFile(join(directory, "modeltoken-groups.json"), "utf8"))
+  for (const entry of Object.values(groupsDisk)) {
+    assert.equal(entry.systemToken, undefined)
+  }
+
+  // Step 4: usage() with the persisted record must still have systemToken and enable check-in/work
+  const usageRes = await plugin.auth.usage(async () => latestSaved)
+  assert.equal(usageRes.error, undefined)
+  assert.ok(usageRes.windows.some(w => w.name === "每日签到"))
+  assert.ok(usageRes.windows.some(w => w.name === "打工状态"))
 })
