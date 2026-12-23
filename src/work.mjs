@@ -529,6 +529,7 @@ async function claimAvailableTasks({ api, token, userId, fallbackTasks = [], sig
 export function buildWorkUsageWindows({
   workInfo,
   qqVerified = true,
+  autoWork = true,
   quotaPerUnit = DEFAULT_QUOTA_PER_UNIT,
   nowMs = Date.now(),
   nextWakeMs = 0,
@@ -553,6 +554,12 @@ export function buildWorkUsageWindows({
       name: "打工状态",
       display: done ? `${jobTitle} 待结算 · 体力 ${staminaText}` : `${jobTitle} · 体力 ${staminaText}`,
       ...(!done && endsAtMs > nowMs ? { resetsAt: endsAtMs } : {}),
+      aside: true,
+    })
+  } else if (!autoWork) {
+    windows.push({
+      name: "打工状态",
+      display: `自动打工已关闭 · 体力 ${staminaText}`,
       aside: true,
     })
   } else {
@@ -1093,11 +1100,15 @@ export async function runFullCheckinAndWork({
     Boolean(workResult?.trainedCoursesCount > 0)
 
   const streak = workResult?.streak || 0
+  const workWakeMs = workResult?.nextWakeMs && workResult.nextWakeMs > finishNowMs
+    ? workResult.nextWakeMs
+    : 0
   return {
     outcome: checkinError && !claimedAnything ? "failed" : claimedAnything ? "claimed" : "done",
     credit: totalCredit,
     ...(streak > 0 ? { streak } : {}),
     until,
+    workWakeMs,
     message: parts.join(" · ") || "已完成签到与打工检查",
   }
 }

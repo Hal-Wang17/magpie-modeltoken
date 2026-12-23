@@ -895,3 +895,124 @@ test("辅助函数校验：sk- 前缀与 Cookie 规范化", () => {
   const h = new Headers({ "set-cookie": "new_api_refresh=s1.t2; Path=/; HttpOnly" })
   assert.equal(extractRefreshCookie(h, "s1")?.cookieJar, "new_api_refresh=s1.t2; new_api_has_session=1")
 })
+
+test("Agent2API 宿主选项契约：所有 auth.options[].key 均为小写规范，默认启用自动打工，关闭时不显示午夜误导倒计时", async t => {
+  const OPTION_KEY_RE = /^[a-z0-9_-]{1,40}$/
+  let hostValues = {}
+  let defs = []
+  const magpieHost = {
+    options: () => Object.fromEntries(defs.map(o => [o.key, typeof hostValues[o.key] === "boolean" ? hostValues[o.key] : o.default === true])),
+    option: (id, key) => magpieHost.options(id)[key] === true,
+  }
+
+  let checking = 928_660 // $1.85732
+  let wallet = 5_000_000
+  let startedCount = 0
+  let activeShift = null
+
+  const server = createServer(async (req, res) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : undefined
+    const url = new URL(req.url, "http://127.0.0.1")
+    res.setHeader("content-type", "application/json")
+
+    if (url.pathname === "/api/user/self") {
+      return res.end(JSON.stringify({
+        success: true,
+        data: { id: 188, username: "tester", group: "赞赏用户", role: 1, qq_verified_at: 1797000000, quota: wallet, used_quota: 0 },
+      }))
+    }
+    if (url.pathname === "/api/user/checkin" && req.method === "GET") {
+      return res.end(JSON.stringify({
+        success: true,
+        data: { enabled: true, stats: { checked_in_today: true, total_checkins: 1, records: [{ checkin_date: shanghaiDay().date, quota_awarded: 75_000_000 }] } },
+      }))
+    }
+    if (url.pathname === "/api/work/overview") {
+      return res.end(JSON.stringify({
+        success: true,
+        data: {
+          profile: { id: 1, user_id: 188, stamina: activeShift ? 36 : 50, reputation: 100, total_earned: 0, current_streak: 1 },
+          settings: { stamina_max: 50, stamina_regen_seconds: 160, full_attendance_shifts: 3, tax_bps: 500 },
+          shift_types: [{ code: "night", name: "夜班", pay_multiplier_bps: 13_000, stamina_multiplier_bps: 14_000, bonus: 500_000, enabled: true }],
+          skills: [{ skill_type: "physical", level: 3, exp: 300 }],
+          tasks: [],
+          active_shift: activeShift,
+        },
+      }))
+    }
+    if (url.pathname === "/api/work/jobs") {
+      return res.end(JSON.stringify({
+        success: true,
+        data: {
+          items: [
+            { id: 27, name: "流浪者", pay_type: "hourly", base_pay: 1_000_000, shift_minutes: 60, stamina_cost: 10, duration_sec: 60, hired: true, enabled: true },
+          ],
+        },
+      }))
+    }
+    if (url.pathname === "/api/work/jobs/27/start" && req.method === "POST") {
+      startedCount += 1
+      const nowSec = Math.floor(Date.now() / 1000)
+      activeShift = { id: 700 + startedCount, job_id: 27, job_name: "流浪者", shift_type: body.shift_type || "night", started_at: nowSec, ends_at: nowSec + 60 }
+      return res.end(JSON.stringify({ success: true, data: { shift: activeShift } }))
+    }
+    if (url.pathname === "/api/work/tasks") {
+      return res.end(JSON.stringify({ success: true, data: { items: [] } }))
+    }
+    if (url.pathname === "/api/bank/overview") {
+      return res.end(JSON.stringify({
+        success: true,
+        data: { accounts: [{ account_type: "checking", status: "active", balance: checking, frozen: 0 }], assets: { checking, net: checking } },
+      }))
+    }
+    if (url.pathname === "/api/bank/accounts/withdraw" && req.method === "POST") {
+      wallet += Number(body.amount)
+      checking -= Number(body.amount)
+      return res.end(JSON.stringify({ success: true, data: { amount: Number(body.amount) } }))
+    }
+    res.statusCode = 404
+    res.end(JSON.stringify({ success: false, message: url.pathname }))
+  })
+
+  await new Promise(r => server.listen(0, "127.0.0.1", r))
+  t.after(() => { server.closeAllConnections(); server.close() })
+  const origin = `http://127.0.0.1:${server.address().port}`
+
+  const plugin = await ModeltokenPlugin(
+    { magpie: magpieHost },
+    { panelBaseUrl: origin, baseUrl: `${origin}/v1`, skipModelsDev: true, enableBackgroundTimer: false },
+  )
+
+  // Verify every declared option passes Agent2API host's strict optionDefinitions filter
+  assert.ok(Array.isArray(plugin.auth.options) && plugin.auth.options.length === 4)
+  for (const opt of plugin.auth.options) {
+    assert.match(opt.key, OPTION_KEY_RE, `option key "${opt.key}" must match Agent2API /^[a-z0-9_-]{1,40}$/`)
+    assert.ok(typeof opt.label === "string" && opt.label.length > 0 && opt.label.length <= 60)
+  }
+  defs = plugin.auth.options.filter(o => OPTION_KEY_RE.test(o.key))
+  assert.equal(defs.length, plugin.auth.options.length)
+
+  const auth = { key: "sk-test", access: "sk-test", systemToken: "sys-tok-188", metadata: { userId: "188" } }
+
+  // 1. With auto_work explicitly disabled: checkin returns midnight until, but usage does NOT show a misleading countdown on 打工状态
+  hostValues = { auto_work: false, auto_withdraw_work_to_wallet: false }
+  const ckDisabled = await plugin.auth.checkin(async () => auth)
+  assert.equal(ckDisabled.outcome, "done")
+  assert.equal(ckDisabled.workWakeMs, undefined)
+  assert.equal(startedCount, 0)
+  const usageDisabled = await plugin.auth.usage(async () => auth)
+  const winDisabled = usageDisabled.windows.find(w => w.name === "打工状态")
+  assert.match(winDisabled.display, /自动打工已关闭 · 体力 50\/50/)
+  assert.equal(winDisabled.resetsAt, undefined)
+
+  // 2. With default Agent2API host options (all true): usage automatically starts shift & withdraws checking balance!
+  hostValues = {}
+  const usageEnabled = await plugin.auth.usage(async () => auth)
+  assert.equal(startedCount, 1)
+  assert.equal(checking, 0)
+  const winEnabled = usageEnabled.windows.find(w => w.name === "打工状态")
+  assert.match(winEnabled.display, /流浪者·夜班 · 体力 36\/50/)
+  assert.ok(winEnabled.resetsAt > Date.now() && winEnabled.resetsAt <= Date.now() + 90_000)
+})

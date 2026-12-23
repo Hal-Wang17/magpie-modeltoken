@@ -43,9 +43,18 @@ async function fetchModelsDevCatalog(signal) {
 }
 
 export const ModeltokenPlugin = async (input = {}, options = {}) => {
-  const flag = (key, fallback) => typeof options[key] === "boolean"
-    ? options[key]
-    : typeof input.magpie?.option === "function" ? input.magpie.option(PROVIDER, key) : fallback
+  const flag = (key, fallback, legacyKey) => {
+    if (typeof options[key] === "boolean") return options[key]
+    if (legacyKey && typeof options[legacyKey] === "boolean") return options[legacyKey]
+    if (typeof input.magpie?.options === "function") {
+      const all = input.magpie.options(PROVIDER)
+      if (typeof all?.[key] === "boolean") return all[key]
+    }
+    if (typeof input.magpie?.option === "function") {
+      return input.magpie.option(PROVIDER, key) === true
+    }
+    return fallback
+  }
 
   const panelOrigin = new URL(options.panelBaseUrl ?? PANEL_SITE).origin
   const baseUrl = new URL(options.baseUrl ?? API_SITE).href.replace(/\/+$/, "")
@@ -78,7 +87,7 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
   }
 
   function scheduleShiftWakeTimer(scope, getAuth, fallbackAuth, wakeAtMs) {
-    if (options.enableBackgroundTimer === false || !flag("autoWork", true)) return
+    if (options.enableBackgroundTimer === false || !flag("auto_work", true, "autoWork")) return
     if (!(Number(wakeAtMs) > Date.now())) return
     const prevTimer = wakeTimers.get(scope)
     if (prevTimer) clearTimeout(prevTimer)
@@ -86,7 +95,7 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
     const delayMs = Math.max(2_000, Math.min(Number(wakeAtMs) - Date.now() + 1_500, 12 * 3_600_000))
     const timer = setTimeout(async () => {
       wakeTimers.delete(scope)
-      if (!flag("autoWork", true)) return
+      if (!flag("auto_work", true, "autoWork")) return
       try {
         const liveAuth = typeof getAuth === "function" ? await getAuth().catch(() => null) : null
         const currentAuth = sessions.latest(liveAuth ?? fallbackAuth)
@@ -117,14 +126,16 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
                 autoStartShift: true,
                 autoHireJobs: true,
                 autoClaimTasks: true,
-                autoTrainSkills: flag("autoTrainWeeklySkill", true),
-                autoWithdrawToWallet: flag("autoWithdrawWorkToWallet", true),
+                autoTrainSkills: flag("auto_train_weekly_skill", true, "autoTrainWeeklySkill"),
+                autoWithdrawToWallet: flag("auto_withdraw_work_to_wallet", true, "autoWithdrawWorkToWallet"),
                 qqVerified,
               })
               if (res?.nextWakeMs > Date.now()) {
                 nextWakeByScope.set(scope, res.nextWakeMs)
                 idleRetryAt.delete(scope)
                 scheduleShiftWakeTimer(scope, getAuth, currentAuth, res.nextWakeMs)
+              } else {
+                nextWakeByScope.delete(scope)
               }
             },
             undefined,
@@ -221,7 +232,7 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
         activeToken,
         uid,
         explicitKey,
-        !explicitKey && flag("createKeysOnLogin", true),
+        !explicitKey && flag("create_keys_on_login", true, "createKeysOnLogin"),
         signal,
       )
       const displayUser = String(user.username || user.display_name || `uid-${uid}`)
@@ -423,9 +434,9 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
           api.bankOverview(token, uid, signal).catch(() => null),
         ])
 
-        const autoWork = flag("autoWork", true)
-        const autoTrain = flag("autoTrainWeeklySkill", true)
-        const autoWithdraw = flag("autoWithdrawWorkToWallet", true)
+        const autoWork = flag("auto_work", true, "autoWork")
+        const autoTrain = flag("auto_train_weekly_skill", true, "autoTrainWeeklySkill")
+        const autoWithdraw = flag("auto_withdraw_work_to_wallet", true, "autoWithdrawWorkToWallet")
         if (checkinInfo?.stats?.checked_in_today) {
           checkedDateByScope.set(scope, day.date)
         }
@@ -460,7 +471,11 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
           ).catch(() => null)
 
           if (workRes) {
-            if (workRes.nextWakeMs > 0) nextWakeByScope.set(scope, workRes.nextWakeMs)
+            if (workRes.nextWakeMs > Date.now()) {
+              nextWakeByScope.set(scope, workRes.nextWakeMs)
+            } else {
+              nextWakeByScope.delete(scope)
+            }
             if (workRes.activeShift) {
               idleRetryAt.delete(scope)
             } else {
@@ -480,7 +495,7 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
         const activeEndsMs = Number(workInfo?.active_shift?.ends_at || 0) * 1000
         const targetWakeMs = activeEndsMs > Date.now()
           ? activeEndsMs + 2_000
-          : (nextWakeByScope.get(scope) ?? 0)
+          : (autoWork ? (nextWakeByScope.get(scope) ?? 0) : 0)
         if (targetWakeMs > Date.now()) {
           scheduleShiftWakeTimer(scope, getAuth, auth, targetWakeMs)
         }
@@ -503,9 +518,10 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
           ...buildWorkUsageWindows({
             workInfo,
             qqVerified,
+            autoWork,
             quotaPerUnit,
             nowMs: Date.now(),
-            nextWakeMs: nextWakeByScope.get(scope) ?? 0,
+            nextWakeMs: autoWork ? (nextWakeByScope.get(scope) ?? 0) : 0,
           }),
         )
 
@@ -580,20 +596,23 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
             token,
             userId: uid,
             quotaPerUnit,
-            enableWork: flag("autoWork", true),
-            autoTrainSkills: flag("autoTrainWeeklySkill", true),
-            autoWithdrawToWallet: flag("autoWithdrawWorkToWallet", true),
+            enableWork: flag("auto_work", true, "autoWork"),
+            autoTrainSkills: flag("auto_train_weekly_skill", true, "autoTrainWeeklySkill"),
+            autoWithdrawToWallet: flag("auto_withdraw_work_to_wallet", true, "autoWithdrawWorkToWallet"),
             signal: context?.signal,
           })
           if (res?.outcome === "claimed" || res?.outcome === "done") {
             checkedDateByScope.set(scope, shanghaiDay().date)
           }
-          if (res?.until > Date.now()) {
-            nextWakeByScope.set(scope, res.until)
-            scheduleShiftWakeTimer(scope, getAuth, auth, res.until)
+          if (res?.workWakeMs > Date.now()) {
+            nextWakeByScope.set(scope, res.workWakeMs)
+            scheduleShiftWakeTimer(scope, getAuth, auth, res.workWakeMs)
+          } else {
+            nextWakeByScope.delete(scope)
           }
           idleRetryAt.delete(scope)
-          return res
+          const { workWakeMs: _workWakeMs, ...report } = res || {}
+          return report
         },
         context?.signal,
         { allowPassword: true },
@@ -624,8 +643,8 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
             autoStartShift: true,
             autoHireJobs: true,
             autoClaimTasks: true,
-            autoTrainSkills: flag("autoTrainWeeklySkill", true),
-            autoWithdrawToWallet: flag("autoWithdrawWorkToWallet", true),
+            autoTrainSkills: flag("auto_train_weekly_skill", true, "autoTrainWeeklySkill"),
+            autoWithdrawToWallet: flag("auto_withdraw_work_to_wallet", true, "autoWithdrawWorkToWallet"),
             qqVerified,
             signal,
           })
@@ -679,28 +698,28 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
       },
       options: [
         {
-          key: "autoWork",
+          key: "auto_work",
           label: "全自动打工、秒级续班与入职新工种",
           description: "自动结算已完成班次、投递/入职所有已解锁新工种、按最大综合收益组合自动开班、领取任务奖，并在班次结束时进程内秒级自动唤醒续班。",
           default: true,
           placement: "top",
         },
         {
-          key: "autoTrainWeeklySkill",
+          key: "auto_train_weekly_skill",
           label: "自动用活期工资进修解锁周常技能奖",
           description: "仅用刚结算的银行活期打工收入（绝不动用原钱包余额）集中进修最低成本课程至 3 级，永久解锁每周 +$5.00 技能任务奖并顺带解锁新工种，达标后自动停止买课。",
           default: true,
           placement: "top",
         },
         {
-          key: "autoWithdrawWorkToWallet",
+          key: "auto_withdraw_work_to_wallet",
           label: "打工工资自动进入钱包",
           description: "结算工资或领取任务奖后，自动将银行活期余额全额免手续费转入 API 钱包额度。",
           default: true,
           placement: "top",
         },
         {
-          key: "createKeysOnLogin",
+          key: "create_keys_on_login",
           label: "登录时若无密钥自动创建",
           description: "账号尚无可用 API 令牌时自动创建一个无限额令牌供模型调用。",
           default: true,
