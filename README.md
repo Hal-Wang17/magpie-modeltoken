@@ -1,6 +1,6 @@
 # magpie-modeltoken
 
-**模型token小店**（`https://www.zdncp.com/`，API 端点 `https://www.zdncp.com/v1`）的 Magpie / Agent2API 通用脚本插件。
+**模型Token小店**（`https://www.zdncp.com/`，API 端点 `https://www.zdncp.com/v1`）的 Magpie / Agent2API 通用脚本插件。
 
 ## 功能特性
 

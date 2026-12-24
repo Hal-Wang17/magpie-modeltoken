@@ -1,4 +1,4 @@
-// 使用独立的临时浏览器会话登录模型token小店（zdncp.com），通过 CDP 注入/捕获同源登录凭据并在结束后只清理本次 profile。
+// 使用独立的临时浏览器会话登录模型Token小店（zdncp.com），通过 CDP 注入/捕获同源登录凭据并在结束后只清理本次 profile。
 import { execFile, spawn } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync } from "node:fs"
 import { rm } from "node:fs/promises"
@@ -145,7 +145,7 @@ function cdpSession(webSocketUrl) {
     const pending = new Map()
     const timer = setTimeout(() => {
       socket.close()
-      reject(new Error("模型token小店浏览器连接超时"))
+      reject(new Error("模型Token小店浏览器连接超时"))
     }, 4000)
 
     const failAll = err => {

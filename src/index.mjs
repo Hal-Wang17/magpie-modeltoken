@@ -21,7 +21,7 @@ import {
 } from "./work.mjs"
 
 const PROVIDER = "modeltoken"
-const DISPLAY_NAME = "模型token小店"
+const DISPLAY_NAME = "模型Token小店"
 const PANEL_SITE = "https://www.zdncp.com"
 const API_SITE = "https://www.zdncp.com/v1"
 const ICON = `data:image/png;base64,${readFileSync(new URL("../assets/logo.png", import.meta.url)).toString("base64")}`
@@ -454,7 +454,7 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
           : undefined
         const selectedKey = (group && routing?.groupKeys?.[group]) || apiKeyOf(current)
         if (!selectedKey) {
-          throw new Error("尚未配置有效的模型 API Key，请重新登录模型token小店或刷新模型列表")
+          throw new Error("尚未配置有效的模型 API Key，请重新登录模型Token小店或刷新模型列表")
         }
 
         // Path safety nets for native protocols regardless of host URL composition.
@@ -905,12 +905,12 @@ export const ModeltokenPlugin = async (input = {}, options = {}) => {
                 url: "",
                 method: "auto",
                 opened: true,
-                instructions: "请在弹出的独立浏览器窗口登录模型token小店（zdncp.com），登录成功后会自动完成接入。",
+                instructions: "请在弹出的独立浏览器窗口登录模型Token小店（zdncp.com），登录成功后会自动完成接入。",
                 async callback(_code, { signal: callbackSignal } = {}) {
                   try {
                     const activeSignal = callbackSignal ?? signal
                     const captured = await browser.session(activeSignal)
-                    if (!captured) return { type: "failed", error: "未检测到模型token小店登录会话" }
+                    if (!captured) return { type: "failed", error: "未检测到模型Token小店登录会话" }
                     const me = await api.self(captured.accessToken, captured.userId, activeSignal)
                     return await finalizePanelLogin({
                       user: me,

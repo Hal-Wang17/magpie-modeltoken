@@ -164,7 +164,7 @@ export function siteClient(siteOrigin, apiBase, userAgent = DEFAULT_UA) {
         try {
           data = await response.json()
         } catch {
-          throw new SiteError(`模型token小店返回非 JSON 响应（HTTP ${response.status}）`, response.status)
+          throw new SiteError(`模型Token小店返回非 JSON 响应（HTTP ${response.status}）`, response.status)
         }
         return { response, data }
       } catch (err) {
